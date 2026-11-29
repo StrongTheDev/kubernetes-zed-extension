@@ -205,6 +205,28 @@ impl Kubectl {
             .map_err(|e| format!("failed to run `{}`: {e}", self.bin))
     }
 
+    /// A kubectl command line with cluster selection, ready to configure.
+    /// No request timeout: for streams that are meant to stay open.
+    pub fn stream_command(&self, args: &[&str]) -> Command {
+        let mut cmd = self.command(args);
+        cmd.args(args);
+        cmd
+    }
+
+    /// Starts a long-running kubectl (`port-forward`, `logs -f`) with piped
+    /// output and no request timeout.
+    pub fn spawn(&self, args: &[&str]) -> std::io::Result<std::process::Child> {
+        let mut cmd = self.command(args);
+        cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        cmd.spawn()
+    }
+
     /// Stable identity of the cluster we talk to, for cache keys.
     pub fn identity(&self) -> String {
         let (k, c) = self.target();

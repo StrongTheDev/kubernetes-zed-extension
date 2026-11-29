@@ -29,22 +29,51 @@ use crate::schema::{self, Problem, Shape, Spot};
 use crate::session::{self, Session};
 use crate::tree::{self, Pos};
 use crate::yaml::{self, Doc};
-use crate::{buffers, checks, cluster};
+use crate::cluster::Lookup;
+use crate::{buffers, checks, cluster, forward, lint, secret, status};
 
-const COMMANDS: &[(&str, &str)] = &[
-    ("kube.apply", "Apply"),
-    ("kube.dryRun", "Dry-run (server)"),
-    ("kube.diff", "Diff against cluster"),
-    ("kube.getLive", "Open live YAML from cluster"),
-    ("kube.describe", "Describe"),
-    ("kube.events", "Show events"),
-    ("kube.logs", "Show logs"),
-    ("kube.delete", "Delete from cluster"),
+/// A code action on one resource. `{}` in the title is the resource label.
+struct Action {
+    command: &'static str,
+    icon: &'static str,
+    title: &'static str,
+    /// Kinds it applies to; empty = all.
+    kinds: &'static [&'static str],
+    /// Needs `metadata.name` (it addresses the live object).
+    named: bool,
+}
+
+const ROLLOUT_KINDS: &[&str] = &["Deployment", "StatefulSet", "DaemonSet"];
+const SCALE_KINDS: &[&str] = &["Deployment", "StatefulSet", "ReplicaSet"];
+const FORWARD_KINDS: &[&str] = &["Pod", "Service", "Deployment", "StatefulSet", "ReplicaSet", "DaemonSet"];
+
+const ACTIONS: &[Action] = &[
+    Action { command: "kube.apply", icon: "🚀", title: "Apply {}", kinds: &[], named: false },
+    Action { command: "kube.dryRun", icon: "🧪", title: "Dry-run {} (server)", kinds: &[], named: false },
+    Action { command: "kube.diff", icon: "🔍", title: "Diff {} against cluster", kinds: &[], named: false },
+    Action { command: "kube.getLive", icon: "📄", title: "Open live YAML of {}", kinds: &[], named: false },
+    Action { command: "kube.describe", icon: "📋", title: "Describe {}", kinds: &[], named: false },
+    Action { command: "kube.events", icon: "🔔", title: "Show events of {}", kinds: &[], named: true },
+    Action { command: "kube.logs", icon: "📜", title: "Show logs of {}", kinds: WORKLOADS, named: true },
+    Action { command: "kube.portForward", icon: "🔌", title: "Port-forward {}…", kinds: FORWARD_KINDS, named: true },
+    Action { command: "kube.scale", icon: "⚖️", title: "Scale {}…", kinds: SCALE_KINDS, named: true },
+    Action { command: "kube.restart", icon: "🔄", title: "Restart {}", kinds: ROLLOUT_KINDS, named: true },
+    Action { command: "kube.history", icon: "🕘", title: "Show rollout history of {}", kinds: ROLLOUT_KINDS, named: true },
+    Action { command: "kube.undo", icon: "⏪", title: "Undo last rollout of {}", kinds: ROLLOUT_KINDS, named: true },
+    Action { command: "kube.delete", icon: "🗑️", title: "Delete {} from cluster", kinds: &[], named: false },
 ];
 
-/// Commands that choose which cluster everything talks to.
-const SESSION_COMMANDS: &[&str] =
-    &["kube.useKubeconfig", "kube.switchContext", "kube.setNamespace", "kube.resetSession", "kube.installTasks"];
+/// Commands that edit the buffer or choose which cluster everything talks to.
+const OTHER_COMMANDS: &[&str] = &[
+    "kube.useKubeconfig",
+    "kube.switchContext",
+    "kube.setNamespace",
+    "kube.resetSession",
+    "kube.installTasks",
+    "kube.stopForward",
+    "kube.decodeSecret",
+    "kube.encodeSecret",
+];
 
 /// Wait for a pause in typing before checking the document.
 const DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(200);
@@ -134,6 +163,10 @@ type KindEntry = (String, String);
 /// Server->client prompts awaiting the user's answer.
 enum Pending {
     Delete { batch: Batch, label: String },
+    /// Runs `args` when the user presses `button`.
+    Confirm { button: String, args: Vec<String>, label: String },
+    Scale { target: String, namespace: Vec<String>, label: String },
+    Ports { target: String, label: String, namespace: Option<String>, choices: Vec<(String, Vec<u16>)> },
     /// Pick a context; `kubeconfig` is set when connecting a new file.
     Context { kubeconfig: Option<String>, choices: Vec<String> },
     Namespace,
@@ -155,23 +188,49 @@ struct Server {
     index: Arc<Mutex<refs::Index>>,
     schemas: Arc<schema::Store>,
     cluster: Arc<cluster::Cache>,
+    forwards: Arc<forward::Forwards>,
+    live: Arc<Live>,
+    /// Best-practice rules turned off in settings.
+    ignored: Arc<Vec<String>>,
+}
+
+/// Live status for inlay hints, refreshed in the background while a
+/// document's hints are being looked at.
+struct Live {
+    store: status::Store,
+    /// Objects whose hints were asked for, by document, and when.
+    watched: Mutex<HashMap<String, (std::time::Instant, Vec<status::Object>)>>,
+    wake: Mutex<std::sync::mpsc::Sender<()>>,
+}
+
+impl Live {
+    /// Fetches again soon, e.g. after something was applied.
+    fn nudge(&self) {
+        self.store.expire_all();
+        let _ = self.wake.lock().unwrap().send(());
+    }
 }
 
 #[derive(Clone, Copy)]
 struct Options {
+    /// Emoji in code action titles instead of a `K8S:` prefix.
+    icons: bool,
     /// Server-side dry-run when a file is opened or saved.
     validate_on_save: bool,
     /// OpenAPI checks while typing.
     schema_validation: bool,
     /// Warnings about references that lead nowhere.
     check_references: bool,
+    /// Inlay hints with each object's state in the cluster.
+    live_status: bool,
+    /// Hints about common mistakes (no resource limits, `:latest`, …).
+    best_practices: bool,
 }
 
 pub fn run(mut kubectl: Kubectl) -> Result<(), String> {
     let (connection, io_threads) = Connection::stdio();
 
-    let commands: Vec<&str> =
-        COMMANDS.iter().map(|(c, _)| *c).chain(SESSION_COMMANDS.iter().copied()).collect();
+    let commands: Vec<&str> = ACTIONS.iter().map(|a| a.command).chain(OTHER_COMMANDS.iter().copied()).collect();
     let capabilities = json!({
         "textDocumentSync": { "openClose": true, "change": 1, "save": { "includeText": false } },
         "hoverProvider": true,
@@ -181,6 +240,7 @@ pub fn run(mut kubectl: Kubectl) -> Result<(), String> {
         "definitionProvider": true,
         "referencesProvider": true,
         "renameProvider": { "prepareProvider": true },
+        "inlayHintProvider": true,
         "executeCommandProvider": { "commands": commands },
     });
     let init = connection
@@ -212,6 +272,7 @@ pub fn run(mut kubectl: Kubectl) -> Result<(), String> {
         roots.extend(init["rootUri"].as_str().and_then(uri_to_path));
     }
 
+    let (wake, wake_rx) = std::sync::mpsc::channel();
     let raw_sender = connection.sender.clone();
     let client = Client {
         sender: Arc::new(move |m| {
@@ -224,9 +285,12 @@ pub fn run(mut kubectl: Kubectl) -> Result<(), String> {
         client,
         kubectl,
         options: Options {
+            icons: opt_bool("codeActionIcons"),
             validate_on_save: opt_bool("validateOnSave"),
             schema_validation: opt_bool("schemaValidation"),
             check_references: opt_bool("checkReferences"),
+            live_status: opt_bool("liveStatus"),
+            best_practices: opt_bool("bestPractices"),
         },
         documents: HashMap::new(),
         generations: Default::default(),
@@ -237,8 +301,23 @@ pub fn run(mut kubectl: Kubectl) -> Result<(), String> {
         index: Default::default(),
         schemas: Default::default(),
         cluster: Default::default(),
+        forwards: Default::default(),
+        ignored: Arc::new(
+            opts["ignoreChecks"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|r| r.as_str().map(String::from))
+                .collect(),
+        ),
+        live: Arc::new(Live { store: Default::default(), watched: Default::default(), wake: Mutex::new(wake) }),
     };
+    let can_refresh = init["capabilities"]["workspace"]["inlayHint"]["refreshSupport"] == true;
+    watch_live(server.client.clone(), server.kubectl.clone(), server.live.clone(), wake_rx, can_refresh);
 
+    for rule in server.ignored.iter().filter(|r| !lint::RULES.contains(&r.as_str())) {
+        server.client.log(format!("ignoreChecks: unknown rule `{rule}` (known: {})", lint::RULES.join(", ")));
+    }
     let client = server.client.clone();
     std::thread::spawn(move || {
         session::sweep();
@@ -262,6 +341,7 @@ pub fn run(mut kubectl: Kubectl) -> Result<(), String> {
     for path in server.documents.keys().filter_map(|u| uri_to_path(u)) {
         buffers::forget(&path);
     }
+    server.forwards.stop_all();
     // The writer thread only stops once every sender clone is gone.
     drop(server);
     drop(connection);
@@ -323,7 +403,7 @@ impl Server {
             }
             return;
         };
-        let (client, kubectl) = (self.client.clone(), self.kubectl.clone());
+        let (client, kubectl, live) = (self.client.clone(), self.kubectl.clone(), self.live.clone());
         match pending {
             Pending::Delete { batch, label } if choice == "Delete" => {
                 std::thread::spawn(move || {
@@ -332,7 +412,35 @@ impl Server {
                         Ok(out) => client.show(3, format!("[{ctx}] {}", out.trim())),
                         Err(e) => client.show(1, format!("[{ctx}] delete {label} failed: {e}")),
                     }
+                    live.nudge();
                 });
+            }
+            Pending::Confirm { button, args, label } if choice == button => {
+                std::thread::spawn(move || {
+                    let ctx = kubectl.current_context();
+                    match kubectl.run(&args.iter().map(String::as_str).collect::<Vec<_>>(), None) {
+                        Ok(out) => client.show(3, format!("[{ctx}] {}", summarize(&out))),
+                        Err(e) => client.show(1, format!("[{ctx}] {} {label} failed: {e}", button.to_lowercase())),
+                    }
+                    live.nudge();
+                });
+            }
+            Pending::Scale { target, namespace, label } => {
+                let Ok(replicas) = choice.parse::<u32>() else { return };
+                std::thread::spawn(move || {
+                    let ctx = kubectl.current_context();
+                    let mut args = vec!["scale".to_string(), target, format!("--replicas={replicas}")];
+                    args.extend(namespace);
+                    match kubectl.run(&args.iter().map(String::as_str).collect::<Vec<_>>(), None) {
+                        Ok(out) => client.show(3, format!("[{ctx}] {}", summarize(&out))),
+                        Err(e) => client.show(1, format!("[{ctx}] scale {label} failed: {e}")),
+                    }
+                    live.nudge();
+                });
+            }
+            Pending::Ports { target, label, namespace, choices } => {
+                let Some((_, ports)) = choices.into_iter().find(|(c, _)| *c == choice) else { return };
+                self.start_forward(target, label, namespace, ports);
             }
             Pending::Context { kubeconfig, choices } if choices.contains(&choice) => {
                 let kubeconfig = kubeconfig.or_else(|| session::load().kubeconfig);
@@ -367,6 +475,10 @@ impl Server {
                 self.client.respond(id, result);
             }
             "textDocument/rename" => self.rename(id, &p),
+            "textDocument/inlayHint" => {
+                let result = self.inlay_hints(&p);
+                self.client.respond(id, result);
+            }
             "textDocument/codeAction" => {
                 let result = self.code_actions(&p);
                 self.client.respond(id, result);
@@ -425,6 +537,7 @@ impl Server {
             index: self.index.clone(),
             schemas: self.schemas.clone(),
             cluster: self.cluster.clone(),
+            ignored: self.ignored.clone(),
         };
         std::thread::spawn(move || {
             let current = || generations.lock().unwrap().get(&uri) == Some(&generation);
@@ -626,12 +739,31 @@ impl Server {
             return self.client.respond(id, Value::Null);
         };
         let text = lines[line].to_string();
+        let wanted = yaml::doc_at(&docs, line).and_then(|(_, doc)| wanted_values(lines, doc, line, &spot));
         let (client, kubectl, schemas) = (self.client.clone(), self.kubectl.clone(), self.schemas.clone());
+        let (index, roots, open, cache) =
+            (self.index.clone(), self.roots.clone(), self.documents.clone(), self.cluster.clone());
         std::thread::spawn(move || {
-            let items = schemas
-                .get(&kubectl, &api, true)
-                .map(|d| completion_items(&d, &kind, &spot, line, &text, col))
-                .unwrap_or_default();
+            let mut items = Vec::new();
+            if let (Some(wanted), Spot::Value { col: start, needs_space, .. }) = (&wanted, &spot) {
+                let all = index.lock().unwrap().collect(&roots, &open, path_to_uri);
+                let cluster = cluster::View { cache: &cache, kubectl: &kubectl, refresh: true };
+                let edit = |name: &str| {
+                    json!({
+                        "range": {
+                            "start": { "line": line, "character": utf16_len(&text[..*start]) },
+                            "end": { "line": line, "character": utf16_len(&text[..col]) }
+                        },
+                        "newText": format!("{}{name}", if *needs_space { " " } else { "" })
+                    })
+                };
+                items.extend(value_candidates(wanted, &all, &cluster).into_iter().map(|(name, detail)| {
+                    json!({ "label": name, "kind": 12, "detail": detail, "filterText": name, "textEdit": edit(&name) })
+                }));
+            }
+            if let Some(d) = schemas.get(&kubectl, &api, true) {
+                items.extend(completion_items(&d, &kind, &spot, line, &text, col));
+            }
             client.respond(id, json!({ "isIncomplete": false, "items": items }));
         });
     }
@@ -644,23 +776,25 @@ impl Server {
         let lines = yaml::lines(&text);
         let docs = yaml::parse(&lines);
         let Some((index, doc)) = yaml::doc_at(&docs, line) else { return json!([]) };
-        let action = |cmd: &str, title: String, idx: i64| {
+        let icons = self.options.icons;
+        let title = |icon: &str, text: &str| if icons { format!("{icon} {text}") } else { format!("K8S: {text}") };
+        let action = |cmd: &str, title: String, arg: i64| {
             json!({
                 "title": title,
                 "kind": "source.kubernetes",
-                "command": { "title": title, "command": cmd, "arguments": [uri, idx] }
+                "command": { "title": title, "command": cmd, "arguments": [uri, arg] }
             })
         };
         let mut session_actions = Vec::new();
         if doc.is_resource() {
             if !doc.is_kubeconfig() {
-                session_actions.push(action("kube.switchContext", "Kubernetes: Switch cluster context...".into(), -1));
-                session_actions.push(action("kube.setNamespace", "Kubernetes: Set default namespace...".into(), -1));
+                session_actions.push(action("kube.switchContext", title("☸️", "Switch cluster context…"), -1));
+                session_actions.push(action("kube.setNamespace", title("🏷️", "Set default namespace…"), -1));
             }
             if session::load().is_active() {
                 session_actions.push(action(
                     "kube.resetSession",
-                    "Kubernetes: Disconnect session, use default kubeconfig".into(),
+                    title("⏏️", "Disconnect session, use default kubeconfig"),
                     -1,
                 ));
             }
@@ -669,32 +803,64 @@ impl Server {
             _ if !doc.is_resource() => {}
             TaskState::Current => {}
             TaskState::Missing => {
-                session_actions.push(action("kube.installTasks", "Kubernetes: Install command palette tasks".into(), -1));
+                session_actions.push(action("kube.installTasks", title("🧩", "Install command palette tasks"), -1));
             }
             TaskState::Outdated => {
-                session_actions.push(action("kube.installTasks", "Kubernetes: Update command palette tasks".into(), -1));
+                session_actions.push(action("kube.installTasks", title("🧩", "Update command palette tasks"), -1));
             }
         }
         if doc.is_kubeconfig() {
-            session_actions.insert(0, action("kube.useKubeconfig", "Kubernetes: Connect using this kubeconfig".into(), -1));
+            session_actions.insert(0, action("kube.useKubeconfig", title("🔗", "Connect using this kubeconfig"), -1));
             return Value::Array(session_actions);
+        }
+        let mut actions = Vec::new();
+        if let (Some(api), Some(line)) = (doc.api_version.as_deref(), api_version_line(&lines, doc)) {
+            if let Some((_, Some(new))) = lint::removed_api(api, doc.kind.as_deref().unwrap_or_default()) {
+                let (start, end) = yaml::value_range(lines[line]).unwrap_or((0, 0));
+                let text = lines[line];
+                let fix = title("🛠️", &format!("Change apiVersion to {new}"));
+                actions.push(json!({
+                    "title": fix,
+                    "kind": "quickfix",
+                    "edit": { "changes": { uri.clone(): [{
+                        "range": {
+                            "start": { "line": line, "character": utf16_len(&text[..start]) },
+                            "end": { "line": line, "character": utf16_len(&text[..end]) }
+                        },
+                        "newText": new
+                    }] } }
+                }));
+            }
+        }
+        // Buffer edits work on any Secret, even one that isn't complete yet.
+        if secret::can_convert(&lines, doc, secret::Direction::Decode) {
+            actions.push(action("kube.decodeSecret", title("🔓", "Decode Secret data into stringData"), index as i64));
+        }
+        if secret::can_convert(&lines, doc, secret::Direction::Encode) {
+            actions.push(action("kube.encodeSecret", title("🔒", "Encode Secret stringData into data"), index as i64));
         }
         if !doc.is_cluster_object(&lines) {
-            return Value::Array(session_actions);
+            actions.extend(session_actions);
+            return Value::Array(actions);
         }
         let label = doc.label();
-        let mut actions: Vec<Value> = COMMANDS
-            .iter()
-            .filter(|(cmd, _)| {
-                *cmd != "kube.logs" || doc.kind.as_deref().is_some_and(|k| WORKLOADS.contains(&k))
-            })
-            .filter(|(cmd, _)| doc.name.is_some() || !matches!(*cmd, "kube.logs" | "kube.events"))
-            .map(|(cmd, title)| action(cmd, format!("Kubernetes: {title} {label}"), index as i64))
-            .collect();
+        let kind = doc.kind.as_deref().unwrap_or_default();
+        let fits = |a: &&Action| (a.kinds.is_empty() || a.kinds.contains(&kind)) && (doc.name.is_some() || !a.named);
+        actions.extend(
+            ACTIONS.iter().filter(fits).map(|a| action(a.command, title(a.icon, &a.title.replace("{}", &label)), index as i64)),
+        );
+        // Delete (always last, always offered) stays last; running forwards
+        // of this resource can be stopped from just above it.
+        let delete_action = actions.pop();
+        for f in self.forwards.active().iter().filter(|f| f.label == label && f.namespace == doc.namespace) {
+            let text = format!("Stop port-forward {label} ({})", f.describe());
+            actions.push(action("kube.stopForward", title("⏹️", &text), f.id as i64));
+        }
+        actions.extend(delete_action);
         let count = docs.iter().filter(|d| d.is_cluster_object(&lines)).count();
         if count > 1 {
-            actions.push(action("kube.apply", format!("Kubernetes: Apply all {count} resources in file"), -1));
-            actions.push(action("kube.diff", format!("Kubernetes: Diff all {count} resources in file"), -1));
+            actions.push(action("kube.apply", title("🚀", &format!("Apply all {count} resources in file")), -1));
+            actions.push(action("kube.diff", title("🔍", &format!("Diff all {count} resources in file")), -1));
         }
         actions.extend(session_actions);
         Value::Array(actions)
@@ -725,6 +891,12 @@ impl Server {
             }
             _ => {}
         }
+        if command == "kube.stopForward" {
+            return match self.forwards.stop(index as u64) {
+                Some(f) => self.client.show(3, format!("Kubernetes: stopped port-forward {} ({})", f.label, f.describe())),
+                None => self.client.show(2, "Kubernetes: that port-forward has already stopped"),
+            };
+        }
         let Some(text) = self.documents.get(uri).cloned() else {
             return self.client.show(1, "Kubernetes: document is not open");
         };
@@ -745,6 +917,51 @@ impl Server {
         let doc = (index >= 0).then(|| selected[0].clone());
         let label = doc.as_ref().map(Doc::label).unwrap_or_else(|| "all resources".into());
 
+        if let ("kube.decodeSecret" | "kube.encodeSecret", Some(doc)) = (command.as_str(), &doc) {
+            let direction =
+                if command == "kube.decodeSecret" { secret::Direction::Decode } else { secret::Direction::Encode };
+            return match secret::convert(&lines, doc, direction) {
+                Ok(edits) => {
+                    let edits: Vec<Value> = edits.iter().map(|e| line_edit(&lines, e)).collect();
+                    self.client.request("workspace/applyEdit", json!({
+                        "label": "Convert Secret",
+                        "edit": { "changes": { uri: edits } }
+                    }));
+                }
+                Err(e) => self.client.show(1, format!("Kubernetes: {e}")),
+            };
+        }
+        let needs_target = matches!(command.as_str(), "kube.restart" | "kube.undo" | "kube.scale" | "kube.portForward");
+        if needs_target {
+            let (target, namespace) = match doc.as_ref().ok_or_else(|| "this action needs a single resource".to_string()).and_then(object_target) {
+                Ok(t) => t,
+                Err(e) => return self.client.show(1, format!("Kubernetes: {e}")),
+            };
+            let ctx = self.kubectl.current_context();
+            match command.as_str() {
+                "kube.restart" | "kube.undo" => {
+                    let (verb, button, warning) = if command == "kube.restart" {
+                        ("restart", "Restart", format!("Restart {label} in '{ctx}'? Its pods are replaced one by one."))
+                    } else {
+                        ("undo", "Undo", format!("Roll {label} in '{ctx}' back to its previous revision?"))
+                    };
+                    let mut args = vec!["rollout".to_string(), verb.into(), target];
+                    args.extend(namespace);
+                    let id = self.client.request(
+                        "window/showMessageRequest",
+                        json!({ "type": 2, "message": warning, "actions": [{ "title": button }, { "title": "Cancel" }] }),
+                    );
+                    self.pending.insert(id, Pending::Confirm { button: button.into(), args, label });
+                }
+                "kube.scale" => self.prompt_scale(target, namespace, label),
+                _ => {
+                    let doc = doc.expect("checked above");
+                    self.prompt_ports(uri, &text, &doc, target, label);
+                }
+            }
+            return;
+        }
+
         if command == "kube.delete" {
             let ctx = self.kubectl.current_context();
             let id = self.client.request(
@@ -761,8 +978,99 @@ impl Server {
             return;
         }
 
+        let (client, kubectl, live) = (self.client.clone(), self.kubectl.clone(), self.live.clone());
+        std::thread::spawn(move || {
+            run_command(&client, &kubectl, &command, &batches, doc.as_ref(), &label);
+            if command == "kube.apply" {
+                live.nudge();
+            }
+        });
+    }
+
+    // -- scale and port-forward ---------------------------------------------
+
+    /// Asks for a replica count, offering numbers around the current one.
+    fn prompt_scale(&mut self, target: String, namespace: Vec<String>, label: String) {
+        let id = self.client.next_request_id();
         let (client, kubectl) = (self.client.clone(), self.kubectl.clone());
-        std::thread::spawn(move || run_command(&client, &kubectl, &command, &batches, doc.as_ref(), &label));
+        let mut args = vec!["get".to_string(), target.clone(), "-o".into(), "jsonpath={.spec.replicas}".into()];
+        args.extend(namespace.iter().cloned());
+        self.pending.insert(id.clone(), Pending::Scale { target, namespace, label: label.clone() });
+        std::thread::spawn(move || {
+            let current = match kubectl.run(&args.iter().map(String::as_str).collect::<Vec<_>>(), None) {
+                Ok(out) => out.trim().parse::<u32>().unwrap_or(1),
+                Err(e) => return client.show(1, format!("Kubernetes: could not read {label}: {e}")),
+            };
+            let mut counts: Vec<u32> = vec![0, 1, 2, 3, 5, 10, current.saturating_sub(1), current + 1, current * 2];
+            counts.retain(|c| *c != current);
+            counts.sort_unstable();
+            counts.dedup();
+            let mut actions: Vec<Value> = counts.iter().map(|c| json!({ "title": c.to_string() })).collect();
+            actions.push(json!({ "title": "Cancel" }));
+            client.request_with(
+                id,
+                "window/showMessageRequest",
+                json!({
+                    "type": 3,
+                    "message": format!("Scale {label} in '{}' (now {current} replicas) to:", kubectl.current_context()),
+                    "actions": actions
+                }),
+            );
+        });
+    }
+
+    /// Ports declared in the manifest; asks which to forward when there are several.
+    fn prompt_ports(&mut self, uri: &str, text: &str, doc: &Doc, target: String, label: String) {
+        let lines = yaml::lines(text);
+        let one = doc.text(&lines);
+        let entry = refs::scan(uri, &one).entries.into_iter().next();
+        let ports: Vec<(Option<String>, u16)> = entry
+            .map(|e| e.ports.into_iter().filter_map(|(n, p)| Some((n, u16::try_from(p?).ok()?))).collect())
+            .unwrap_or_default();
+        let namespace = doc.namespace.clone();
+        match ports.as_slice() {
+            [] => self.client.show(
+                2,
+                format!("Kubernetes: {label} declares no ports to forward (containerPort, or Service ports)"),
+            ),
+            [(_, port)] => self.start_forward(target, label, namespace, vec![*port]),
+            _ => {
+                let mut choices: Vec<(String, Vec<u16>)> = ports
+                    .iter()
+                    .map(|(n, p)| (n.as_ref().map_or_else(|| p.to_string(), |n| format!("{p} ({n})")), vec![*p]))
+                    .collect();
+                choices.push(("All ports".into(), ports.iter().map(|(_, p)| *p).collect()));
+                let mut actions: Vec<Value> = choices.iter().map(|(c, _)| json!({ "title": c })).collect();
+                actions.push(json!({ "title": "Cancel" }));
+                let id = self.client.request(
+                    "window/showMessageRequest",
+                    json!({ "type": 3, "message": format!("Port-forward which port of {label}?"), "actions": actions }),
+                );
+                self.pending.insert(id, Pending::Ports { target, label, namespace, choices });
+            }
+        }
+    }
+
+    fn start_forward(&self, target: String, label: String, namespace: Option<String>, ports: Vec<u16>) {
+        let (client, kubectl, forwards) = (self.client.clone(), self.kubectl.clone(), self.forwards.clone());
+        std::thread::spawn(move || {
+            let ended_client = client.clone();
+            let ended = move |info: forward::Info, err: String| {
+                let why = if err.is_empty() { String::new() } else { format!(": {}", err.lines().last().unwrap_or_default()) };
+                ended_client.show(2, format!("Kubernetes: port-forward {} ({}) stopped{why}", info.label, info.describe()));
+            };
+            match forwards.start(&kubectl, &target, &label, namespace.as_deref(), &ports, ended) {
+                Ok(info) => client.show(
+                    3,
+                    format!(
+                        "[{}] Forwarding {} for {label}. Stop it from the code actions (ctrl-.) on this resource.",
+                        info.context,
+                        info.describe()
+                    ),
+                ),
+                Err(e) => client.show(1, format!("Kubernetes: port-forward {label} failed: {e}")),
+            }
+        });
     }
 
     // -- cluster selection ---------------------------------------------------
@@ -870,7 +1178,7 @@ impl Server {
         std::thread::spawn(move || match kubectl.server_version() {
             Ok(v) => client.show(
                 3,
-                format!("Kubernetes: connected to {label} (server {v}). Editor actions and Agent tools now use this cluster."),
+                format!("Kubernetes: connected to {label} (server {v}). Editor actions and tasks now use this cluster."),
             ),
             Err(e) => client.show(2, format!("Kubernetes: switched to {label}, but the cluster is not reachable: {e}")),
         });
@@ -992,6 +1300,50 @@ impl Server {
         });
     }
 
+    // -- live status ---------------------------------------------------------
+
+    /// Answers from what is known; unknown or old states are fetched in the
+    /// background, and the client is asked to refresh when they change.
+    fn inlay_hints(&self, p: &Value) -> Value {
+        let Some((uri, text)) = self.text(p).filter(|_| self.options.live_status) else { return json!([]) };
+        let lines = yaml::lines(&text);
+        let docs = yaml::parse(&lines);
+        if uri_to_path(&uri).as_deref().is_some_and(checks::is_patch) {
+            return json!([]);
+        }
+        let first = p["range"]["start"]["line"].as_u64().unwrap_or(0) as usize;
+        let last = p["range"]["end"]["line"].as_u64().map_or(usize::MAX, |l| l as usize);
+        let mut objects = Vec::new();
+        let mut hints = Vec::new();
+        let mut stale = false;
+        for doc in docs.iter().filter(|d| d.is_cluster_object(&lines) && d.name.is_some()) {
+            let Ok((target, _)) = object_target(doc) else { continue };
+            let object = status::Object {
+                kind: doc.kind.clone().unwrap_or_default(),
+                name: doc.name.clone().unwrap_or_default(),
+                namespace: doc.namespace.clone(),
+                target,
+            };
+            let (known, old) = self.live.store.get(&self.kubectl, &object);
+            stale |= old;
+            let line = doc.name_line.or(doc.kind_line).unwrap_or(doc.start);
+            if let Some(state) = known.filter(|_| (first..=last).contains(&line)) {
+                hints.push(json!({
+                    "position": { "line": line, "character": utf16_len(lines[line]) },
+                    "label": state.unwrap_or_else(|| "○ not in cluster".into()),
+                    "paddingLeft": true,
+                    "tooltip": "Live status from the cluster, refreshed while you look at it (setting: liveStatus)"
+                }));
+            }
+            objects.push(object);
+        }
+        self.live.watched.lock().unwrap().insert(uri, (std::time::Instant::now(), objects));
+        if stale {
+            let _ = self.live.wake.lock().unwrap().send(());
+        }
+        Value::Array(hints)
+    }
+
     // -- symbols -------------------------------------------------------------
 
     fn symbols(&self, p: &Value) -> Value {
@@ -1020,6 +1372,41 @@ impl Server {
             .collect();
         Value::Array(symbols)
     }
+}
+
+/// Keeps the status of watched documents current: every few seconds while
+/// something is still changing, otherwise every 15 seconds.
+fn watch_live(client: Client, kubectl: Kubectl, live: Arc<Live>, wake: std::sync::mpsc::Receiver<()>, can_refresh: bool) {
+    const LOOKED_AT: std::time::Duration = std::time::Duration::from_secs(120);
+    std::thread::spawn(move || {
+        let mut busy = false;
+        loop {
+            let wait = std::time::Duration::from_secs(if busy { 4 } else { 15 });
+            if let Err(std::sync::mpsc::RecvTimeoutError::Disconnected) = wake.recv_timeout(wait) {
+                return;
+            }
+            while wake.try_recv().is_ok() {} // one fetch for a burst of requests
+            let objects: Vec<status::Object> = {
+                let mut watched = live.watched.lock().unwrap();
+                watched.retain(|_, (at, _)| at.elapsed() < LOOKED_AT);
+                let mut all: Vec<status::Object> = watched.values().flat_map(|(_, o)| o.iter().cloned()).collect();
+                all.sort_by(|a, b| (&a.namespace, &a.target).cmp(&(&b.namespace, &b.target)));
+                all.dedup();
+                all
+            };
+            if objects.is_empty() {
+                busy = false;
+                continue;
+            }
+            let changed = live.store.fetch(&kubectl, &objects);
+            busy = objects.iter().any(|o| {
+                live.store.get(&kubectl, o).0.flatten().is_some_and(|s| s.starts_with('⟳'))
+            });
+            if changed && can_refresh {
+                client.request("workspace/inlayHint/refresh", Value::Null);
+            }
+        }
+    });
 }
 
 fn run_command(
@@ -1057,16 +1444,7 @@ fn run_command(
         },
         Err(e) => client.show(1, format!("[{ctx}] {verb} {label} failed: {e}")),
     };
-    let target = || -> Result<(String, Vec<String>), String> {
-        let doc = doc.ok_or("this action needs a single resource")?;
-        let kind = safe_arg(doc.kind.as_deref().unwrap_or_default(), "kind")?;
-        let name = safe_arg(doc.name.as_deref().ok_or("resource has no metadata.name")?, "name")?;
-        let ns = match &doc.namespace {
-            Some(ns) => vec!["-n".to_string(), safe_arg(ns, "namespace")?],
-            None => Vec::new(),
-        };
-        Ok((format!("{}/{name}", kind.to_lowercase()), ns))
-    };
+    let target = || doc.ok_or_else(|| "this action needs a single resource".to_string()).and_then(object_target);
 
     match command {
         "kube.apply" => report(run_manifest(&["apply", "-f", "-"]), "apply"),
@@ -1088,6 +1466,15 @@ fn run_command(
                 open(Ok(diff), "diff", "diff");
             }
         }
+        "kube.history" => open(
+            target().and_then(|(t, ns)| {
+                let mut args = vec!["rollout".to_string(), "history".into(), t];
+                args.extend(ns);
+                kubectl.run(&args.iter().map(String::as_str).collect::<Vec<_>>(), None)
+            }),
+            "history",
+            "txt",
+        ),
         "kube.getLive" => open(run_manifest(&["get", "-f", "-", "-o", "yaml"]), "live", "yaml"),
         "kube.describe" => open(run_manifest(&["describe", "-f", "-"]), "describe", "txt"),
         "kube.events" => open(
@@ -1115,6 +1502,44 @@ fn run_command(
 
 // ---------------------------------------------------------------------------
 // Helpers
+
+fn api_version_line(lines: &[&str], doc: &Doc) -> Option<usize> {
+    (doc.start..doc.end).find(|l| yaml::key_of(lines[*l]).is_some_and(|(c, k, _)| c == 0 && k == "apiVersion"))
+}
+
+/// `kind/name` and the `-n` arguments that address a document's live object.
+fn object_target(doc: &Doc) -> Result<(String, Vec<String>), String> {
+    let kind = safe_arg(doc.kind.as_deref().unwrap_or_default(), "kind")?;
+    let name = safe_arg(doc.name.as_deref().ok_or("resource has no metadata.name")?, "name")?;
+    let ns = match &doc.namespace {
+        Some(ns) => vec!["-n".to_string(), safe_arg(ns, "namespace")?],
+        None => Vec::new(),
+    };
+    let group = doc.api_version.as_deref().and_then(|v| v.split_once('/')).map(|(g, _)| g).unwrap_or_default();
+    // `deployment.apps/web` keeps custom resources with common names unambiguous.
+    let resource = if group.is_empty() || group.ends_with(".k8s.io") || !group.contains('.') {
+        kind.to_lowercase()
+    } else {
+        format!("{}.{group}", kind.to_lowercase())
+    };
+    Ok((format!("{resource}/{name}"), ns))
+}
+
+/// An LSP edit replacing whole lines.
+fn line_edit(lines: &[&str], e: &secret::LineEdit) -> Value {
+    // At the end of a file without a final newline, end at the last character.
+    let end = if e.end < lines.len() {
+        json!({ "line": e.end, "character": 0 })
+    } else {
+        let last = lines.len() - 1;
+        json!({ "line": last, "character": utf16_len(lines[last]) })
+    };
+    let mut text = e.text.clone();
+    if e.end >= lines.len() && text.ends_with('\n') {
+        text.pop();
+    }
+    json!({ "range": { "start": { "line": e.start, "character": 0 }, "end": end }, "newText": text })
+}
 
 fn batch_args<'a>(base: &[&'a str], batch: &'a Batch) -> Vec<&'a str> {
     base.iter().copied().chain(batch.namespace.iter().map(String::as_str)).collect()
@@ -1148,6 +1573,82 @@ fn place_range(p: &Place) -> Value {
         "start": { "line": p.line, "character": utf16_len(&p.text[..p.start]) },
         "end": { "line": p.line, "character": utf16_len(&p.text[..p.end]) }
     })
+}
+
+/// Values that name other objects, which completion can offer.
+#[derive(Debug, PartialEq)]
+enum Wanted {
+    Names { kind: String, namespace: Option<String> },
+    Keys { kind: String, name: String, namespace: Option<String> },
+    Namespaces,
+}
+
+fn wanted_values(lines: &[&str], doc: &Doc, line: usize, spot: &Spot) -> Option<Wanted> {
+    let Spot::Value { path, .. } = spot else { return None };
+    if let Some((kind, namespace)) = refs::named_kind_at(lines, doc, line) {
+        return Some(Wanted::Names { kind, namespace });
+    }
+    let parent = path.len().checked_sub(2).map(|i| path[i].as_str()).unwrap_or("");
+    match (parent, path.last()?.as_str()) {
+        ("configMapKeyRef" | "secretKeyRef", "key") => {
+            let siblings = yaml::siblings(lines, doc, line);
+            let name = siblings.into_iter().find(|(k, v)| k == "name" && !v.is_empty())?.1;
+            let kind = if parent == "secretKeyRef" { "Secret" } else { "ConfigMap" };
+            Some(Wanted::Keys { kind: kind.into(), name, namespace: doc.namespace.clone() })
+        }
+        ("metadata", "namespace") if path.len() == 2 => Some(Wanted::Namespaces),
+        ("subjects" | "", "namespace") => Some(Wanted::Namespaces),
+        _ => None,
+    }
+}
+
+/// `(value, where it was found)`, from the workspace and the cluster.
+fn value_candidates(wanted: &Wanted, all: &refs::Contents, cluster: &cluster::View) -> Vec<(String, String)> {
+    let mut found: std::collections::BTreeMap<String, (bool, bool)> = Default::default();
+    let fits = |a: &Option<String>, b: &Option<String>| a.is_none() || b.is_none() || a == b;
+    let (label, local, remote): (String, Vec<String>, Option<Arc<std::collections::HashSet<String>>>) = match wanted {
+        Wanted::Names { kind, namespace } => (
+            kind.clone(),
+            all.entries
+                .iter()
+                .filter(|e| &e.kind == kind && (refs::is_cluster_scoped(kind) || fits(&e.namespace, namespace)))
+                .map(|e| e.name.clone())
+                .collect(),
+            cluster.names(kind, namespace.as_deref().filter(|_| !refs::is_cluster_scoped(kind))),
+        ),
+        Wanted::Keys { kind, name, namespace } => {
+            let local: Vec<String> = all
+                .entries
+                .iter()
+                .filter(|e| &e.kind == kind && &e.name == name && fits(&e.namespace, namespace))
+                .flat_map(|e| e.keys.clone().unwrap_or_default())
+                .collect();
+            let remote = if local.is_empty() { cluster.keys(kind, name, namespace.as_deref()) } else { None };
+            (format!("key of {kind} {name}"), local, remote)
+        }
+        Wanted::Namespaces => (
+            "Namespace".into(),
+            all.entries.iter().filter(|e| e.kind == "Namespace").map(|e| e.name.clone()).collect(),
+            cluster.names("Namespace", None),
+        ),
+    };
+    for name in local {
+        found.entry(name).or_default().0 = true;
+    }
+    for name in remote.iter().flat_map(|r| r.iter()) {
+        found.entry(name.clone()).or_default().1 = true;
+    }
+    found
+        .into_iter()
+        .map(|(name, (here, there))| {
+            let place = match (here, there) {
+                (true, true) => "workspace and cluster",
+                (true, false) => "workspace",
+                _ => "cluster",
+            };
+            (name, format!("{label} · {place}"))
+        })
+        .collect()
 }
 
 fn completion_items(
@@ -1232,6 +1733,7 @@ struct Analysis {
     index: Arc<Mutex<refs::Index>>,
     schemas: Arc<schema::Store>,
     cluster: Arc<cluster::Cache>,
+    ignored: Arc<Vec<String>>,
 }
 
 impl Analysis {
@@ -1254,7 +1756,21 @@ impl Analysis {
                 problems.extend(checks::check(uri, lines, doc, &all, &cluster));
             }
         }
-        problems.iter().map(|p| problem_diagnostic(lines, p)).collect()
+        let mut diags: Vec<Value> = problems.iter().map(|p| problem_diagnostic(lines, p)).collect();
+        if self.options.best_practices && !patch {
+            for doc in objects() {
+                let Some(root) = tree::parse(lines, doc) else { continue };
+                for hint in lint::check(lines, doc, &root) {
+                    if self.ignored.iter().any(|r| r == hint.rule) {
+                        continue;
+                    }
+                    let mut d = problem_diagnostic(lines, &hint.problem);
+                    d["code"] = json!(hint.rule);
+                    diags.push(d);
+                }
+            }
+        }
+        diags
     }
 }
 

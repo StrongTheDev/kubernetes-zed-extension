@@ -1,270 +1,226 @@
 # Kubernetes plugin for Zed
 ```md This is an intentional markdown block
 Features: 
-- Field completion and validation from your cluster's schemas
-- kubectl explain on hover, apply/diff/delete/describe/logs code actions
+- Field and value completion and validation from your cluster's schemas
+- kubectl explain on hover
+- apply/diff/delete/describe/logs/scale/restart/rollback/port-forward code actions
+- live status of each object next to its name
+- best-practice hints
 - go to definition
 - find usages
 - rename
 - broken reference warnings
-- log streaming
+- log streaming, pod shells and port-forwarding in the terminal
 - per-session cluster selection
 - and an MCP server so the Agent can browse your cluster.
 ```
 
 ---
 
-Kubernetes tooling for [Zed](https://zed.dev), aiming at feature parity with the
-JetBrains Kubernetes plugin. It has two parts:
+Unofficial Kubernetes tooling for [Zed](https://zed.dev), aiming at feature parity
+with the JetBrains Kubernetes plugin. Open any YAML file with Kubernetes objects
+and it works against the cluster your `kubectl` talks to.
 
-| Part | Where | What it does |
-|---|---|---|
-| **Zed extension** (WASM) | repo root (`extension.toml`, `src/lib.rs`) | Registers a YAML language server and an MCP context server, and launches `kube-lsp` for both |
-| **`kube-lsp`** (native) | [`kube-lsp/`](kube-lsp) | One binary. `kube-lsp lsp` is the language server and `kube-lsp mcp` is the MCP server. Both talk to the cluster through your `kubectl` |
+## Getting started
 
-## What works today
+1. **Install the extension** from Zed's extension list (`zed: extensions`).
+   It downloads its helper, `kube-lsp`, from this repository's
+   [releases](https://github.com/StrongTheDev/kubernetes-zed-extension/releases)
+   the first time you open a YAML file.
+2. **Have `kubectl` working** in your shell. The plugin uses your kubeconfig, auth
+   plugins and cloud logins exactly as your terminal does.
+3. **Add the command palette tasks.** Open a manifest, press `ctrl-.` (`cmd-.` on
+   macOS) and choose **🧩 Install command palette tasks**. This adds the
+   "Kubernetes: …" entries (pick a kubeconfig, stream logs, open a shell,
+   port-forward) to Zed's `task: spawn` list. When an update brings new tasks the
+   same action comes back as **Update command palette tasks**.
+4. **Recommended settings** (`zed: open settings`):
 
-**In the editor (LSP), on any YAML file that contains Kubernetes objects:**
+   ```jsonc
+   {
+     // Live status next to each object (✓ 3/3 ready). Zed hides inlay hints by default.
+     "inlay_hints": { "enabled": true },
+     // F2 rename goes to the first YAML server that can rename; make it this one.
+     "languages": { "YAML": { "language_servers": ["kube-lsp", "..."] } }
+   }
+   ```
 
-- **Hover docs**: hover any field (e.g. `spec.template.spec.containers.image`) to see
-  `kubectl explain` output for that exact path, from your cluster's own schema
-  (CRDs included).
-- **Code actions** (`ctrl-.`), for the resource under the cursor:
-  Apply · Dry-run (server) · Diff against cluster · Open live YAML · Describe ·
-  Show events · Show logs (workloads) · Delete (asks first), plus Apply/Diff for
-  every resource in the file.
-- **Field completion** from the cluster's OpenAPI v3 schemas, CRDs included: field
-  names (required ones first, with type and documentation), enum values and
-  booleans. Plus `kind:` and `apiVersion:` from the discovery API.
-- **Validation while typing** against the same schemas: unknown fields (with a
-  "did you mean"), wrong types (`value: 80` where a string is needed), values
-  outside an enum, missing required fields. Schemas are cached on disk, so both
-  this and completion keep working offline once a cluster has been reached.
-- **Broken references**: a ConfigMap, Secret, PVC, ServiceAccount, Service, … that
-  is neither in the workspace nor in the cluster; a missing `configMapKeyRef` /
-  `secretKeyRef` key; a Service selector that matches nothing; a `targetPort` or
-  Ingress backend port that doesn't exist; a workload whose selector doesn't match
-  its own pod labels. Objects created by kustomize generators, cert-manager,
-  SealedSecrets and ExternalSecrets count as existing. Nothing is reported as
-  missing while the cluster can't be asked.
-- **Validation on save**: a server-side `--dry-run=server --validate=strict`,
-  skipped quietly when no cluster is reachable and for kustomize patches.
-- **Go to definition** (`F12` / `cmd-click`): jump from a reference to the
-  object it names, anywhere in the workspace. Works for `configMapRef`/`configMapKeyRef`/
-  `configMap` volumes, `secretRef`/`secretKeyRef`/`secret` volumes/`imagePullSecrets`/
-  Ingress TLS, `claimName`, `serviceAccountName`, StatefulSet `serviceName`, Ingress
-  backends, `scaleTargetRef`, RBAC `roleRef` and `subjects`, and the storage, priority,
-  ingress and runtime class names. On a **label selector** (Service `selector`,
-  `matchLabels`) it lists the workloads whose pods carry those labels. Named
-  objects that aren't in the workspace open as live YAML from the cluster.
-- **Find usages** (`shift-alt-F12`) on an object's name or on a reference to it,
-  including the Services and policies whose selector picks a workload.
-- **Rename** (`F2`) an object and every reference to it, across the workspace.
-  Files only: the cluster keeps the old object until you delete it. Zed asks the
-  first language server that can rename, so put this one first:
-  `"languages": { "YAML": { "language_servers": ["kube-lsp", "..."] } }`.
-- **Outline**: each resource (`Deployment/web`, `Service/web`) appears in the
-  outline panel and symbol search.
-- **Snippets**: not included. Install the community
-  [kubernetes-snippets](https://github.com/zed-kubernetes/kubernetes-snippets)
-  extension; the two work side by side.
+For snippets, also install the community
+[kubernetes-snippets](https://github.com/zed-kubernetes/kubernetes-snippets)
+extension. The two work side by side.
 
-**In the Agent panel (MCP context server `kubernetes`):**
-`kubernetes_contexts`, `_api_resources`, `_get`, `_describe`, `_logs`, `_events`,
-`_explain`, `_top`, plus `_use_kubeconfig`, `_use_context`, `_use_namespace`
-and `_reset_session` for choosing the cluster. These tools are always available. The ones that
-change the cluster are `_apply`, `_delete`, `_scale` and `_rollout_restart`.
-Set `read_only: true` to hide them.
+## In the editor
 
-Every kubectl call uses your normal kubeconfig, auth plugins and shell
-environment. Actions report which context they ran against.
+- **Completion** of field names (with types and docs, required fields first),
+  enum values and booleans from your cluster's OpenAPI schemas, CRDs included.
+  Names are completed too: ConfigMaps, Secrets, Services, ServiceAccounts, PVCs,
+  storage/ingress/priority classes and so on, from your workspace and the cluster,
+  plus the keys of a ConfigMap or Secret and namespaces.
+- **Validation while you type**: unknown fields (with a "did you mean"), wrong
+  types, values outside an enum, missing required fields. A server-side dry run
+  runs when you save.
+- **Broken references**: a ConfigMap, Secret, PVC, Service, … that exists neither
+  in the workspace nor in the cluster, a missing key, a Service selector that
+  matches nothing, a `targetPort` that no container declares.
+- **Best-practice hints** (shown as hints, never errors): images without a pinned
+  tag, containers without resource requests or a memory limit, no readiness
+  probe, privileged containers, host namespaces, `hostPath` volumes, root users,
+  powerful capabilities, passwords written in plain text, and API versions that
+  newer Kubernetes removed (with a one-click fix). Silence one with
+  `# kube-lsp: ignore <rule>` on the line or the line above.
+- **Hover** a field to read `kubectl explain` for it.
+- **Go to definition** (`F12`) from a reference to the object it names, anywhere in
+  the workspace, or to the live object from the cluster. On a label selector it
+  lists the workloads it selects.
+- **Find usages** (`shift-alt-F12`) and **rename** (`F2`) across the workspace.
+  Renaming changes your files only; delete the old object from the cluster yourself.
+- **Outline** of every object in the file.
 
-## Choosing a cluster (like JetBrains' "select / paste kubeconfig")
+### Code actions (`ctrl-.`)
 
-By default the extension uses your default kubeconfig and its `current-context`.
-To work against another cluster for the session:
+On the object under the cursor:
+
+| | |
+|---|---|
+| 🚀 Apply · 🧪 Dry-run · 🔍 Diff against cluster | also for all objects in the file |
+| 📄 Open live YAML · 📋 Describe · 🔔 Show events · 📜 Show logs | opens the result in a new tab |
+| ⚖️ Scale… · 🔄 Restart · 🕘 Rollout history · ⏪ Undo last rollout | Deployments, StatefulSets (and DaemonSets, ReplicaSets where it applies) |
+| 🔌 Port-forward… · ⏹️ Stop port-forward | runs in the background until you stop it or close Zed |
+| 🔓 Decode Secret data · 🔒 Encode stringData | edits the buffer so you can read and change values |
+| 🗑️ Delete from cluster | asks first |
+
+Actions that change the cluster tell you which context they ran against. Restart,
+undo and delete ask for confirmation. Prefer text? Set `codeActionIcons` to
+`false` and the titles start with `K8S:` instead.
+
+### Live status
+
+With inlay hints on, each object shows its state in the cluster next to its name,
+such as `✓ 3/3 ready · 2d`, `✗ CrashLoopBackOff · 4 restarts`, `⟳ Pending`,
+`· ClusterIP 10.43.0.10` or `○ not in cluster`. It refreshes on its own while you
+look at the file, quickly while something is still rolling out.
+
+## In the terminal (Zed tasks)
+
+Run them with `task: spawn` once the tasks are installed (step 3 above):
+
+| Task | Does |
+|---|---|
+| Kubernetes: Stream logs (resource under cursor) | Follows the logs of every pod of the workload under the cursor. Pods created later (a rollout, a scale-up) are picked up, and streams reconnect after a container restarts |
+| Kubernetes: Shell into pod (resource under cursor) | Opens `bash` (or `sh`) in a pod of the resource, asking which pod and container when there are several |
+| Kubernetes: Port-forward (resource under cursor) | Forwards the resource's ports to `localhost`, reconnecting when the pod behind it is replaced |
+| Kubernetes: Stream logs… · Shell into pod… · Port-forward… | The same, picking the target from the cluster |
+| Kubernetes: Select kubeconfig… | Opens a file dialog, then asks for the context |
+| Kubernetes: Switch context… · Set default namespace… | Menus in the terminal |
+| Kubernetes: Use default kubeconfig · Connection status | |
+
+"Under the cursor" means what you see, even with unsaved edits.
+[`zed/keymap.json`](zed/keymap.json) has optional key bindings, for example
+`ctrl-alt-l` for logs and `ctrl-alt-s` for a shell.
+
+## Choosing a cluster
+
+By default the plugin uses your default kubeconfig and its current context. To use
+another cluster for a while:
 
 | You want to… | Do this |
 |---|---|
-| **Pick a kubeconfig file from a dialog** | Command palette, `task: spawn`, then **Kubernetes: Select kubeconfig…**. The OS file picker opens in `~/.kube` and you choose the context in the terminal (setup below) |
-| **Use a kubeconfig file** | Open the file in Zed, press `ctrl-.` (`cmd-.`) anywhere in it, then **Kubernetes: Connect using this kubeconfig** |
-| **Paste a kubeconfig** | `ctrl-n`, paste, set the language to YAML, then save it anywhere and use the same action. If you connect without saving after an edit, the buffer contents are copied to a private file instead (see below) |
-| **Switch context** | `ctrl-.` in any manifest, then **Kubernetes: Switch cluster context…** to pick from the active kubeconfig's contexts |
-| **Set a default namespace** | `ctrl-.`, then **Kubernetes: Set default namespace…**, or the task of the same name (lists every namespace) |
-| **Go back to default** | `ctrl-.`, then **Kubernetes: Disconnect session, use default kubeconfig** |
-| **Ask the Agent** | *"connect to the staging context in ~/kube/staging.yaml"* runs the `kubernetes_use_kubeconfig` tool |
+| Use a kubeconfig file | Open it in Zed, press `ctrl-.`, then **🔗 Connect using this kubeconfig**, or run the **Select kubeconfig…** task |
+| Paste a kubeconfig | Paste it into a new buffer, set the language to YAML, then use the same action |
+| Switch context | `ctrl-.` in any manifest, then **☸️ Switch cluster context…** |
+| Set a default namespace | `ctrl-.`, then **🏷️ Set default namespace…** |
+| Go back to your default | `ctrl-.`, then **⏏️ Disconnect session** |
 
-If a kubeconfig has several contexts, Zed asks which one to use. The extension
-then checks the connection and reports the server version, or a warning if the
-cluster can't be reached.
+- **Your own kubeconfig is never changed.** The choice is passed to each kubectl
+  call, so your terminal keeps its own context.
+- The choice lasts until you disconnect, also across Zed restarts. Editor actions,
+  tasks and the Agent tools all use it.
+- A kubeconfig named `config` without an extension isn't detected as YAML. Add
+  `"file_types": { "YAML": ["**/.kube/config"] }` to your settings.
 
-How it behaves:
+## Agent tools (MCP)
 
-- **The editor and the Agent share one selection.** It's stored in
-  `%LOCALAPPDATA%\kube-lsp\session.json` (`~/.local/state/kube-lsp/` on Linux and
-  macOS), so code actions, hovers, validation and Agent tools all hit the same
-  cluster.
-- **Your own kubeconfig is never modified.** The selection is passed as
-  `--kubeconfig/--context` on every call, unlike `kubectl config use-context`.
-  Your terminal keeps its own context.
-- **The selection outlives a Zed restart** and lasts until you disconnect. It
-  takes precedence over the `kubeconfig`/`context` values in settings.
-- **Saved files are used in place**, so relative `certificate-authority:` paths
-  keep working. Buffer contents that differ from disk are copied to
-  `kube-lsp/kubeconfigs/` (mode 0600 on Unix). That copy is deleted when you
-  disconnect, switch to another kubeconfig or cancel the context prompt.
-- **Results of actions** (describe, logs, live YAML, …) go to `kube-lsp/output/`,
-  readable only by you, and are removed after a day. Jumping to a Secret that
-  isn't in the workspace opens it with its values redacted.
-- **The default namespace** applies to manifests without `metadata.namespace`
-  (apply, diff, validation, and so on) and to Agent tools called without a
-  namespace. Manifests that name their namespace keep it. Switching kubeconfig
-  or context resets it to the context's own default.
-- A kubeconfig named `config` with no extension isn't detected as YAML. Fix that
-  with `"file_types": { "YAML": ["**/.kube/config"] }` in your settings.
-
-### Command palette entries (Zed tasks)
-
-Zed extensions can't add their own command palette actions, so these are
-shipped as [tasks](https://zed.dev/docs/tasks) that run `kube-lsp` subcommands:
-
-1. In any manifest press `ctrl-.`, then **Kubernetes: Install command palette
-   tasks**. It adds the entries to your Zed `tasks.json` and leaves everything
-   else in that file alone. The action comes back as **Update** when a new version
-   brings more tasks.
-2. Optionally bind keys using [`zed/keymap.json`](zed/keymap.json)
-   (`ctrl-alt-k` opens the picker, `ctrl-alt-l` streams logs for the resource
-   under the cursor).
-
-Tasks run the same binary as the editor: the language server keeps a copy of
-itself at a fixed path (`kube-lsp/bin/` next to the session file above) and the
-installed tasks call that, so nothing needs to be on PATH. The entries in
-[`zed/tasks.json`](zed/tasks.json) use `kube-lsp` from PATH instead, for
-pasting into a project's `.zed/tasks.json`.
-
-| Task | Runs | Does |
-|---|---|---|
-| Kubernetes: Select kubeconfig… | `kube-lsp select-kubeconfig` | Native file dialog (Windows Forms, macOS `osascript`, Linux `zenity`/`kdialog`; falls back to typing a path), then a numbered context menu |
-| Kubernetes: Switch context… | `kube-lsp switch-context` | Context menu for the active kubeconfig |
-| Kubernetes: Set default namespace… | `kube-lsp set-namespace` | Namespace menu from the cluster |
-| Kubernetes: Stream logs (resource under cursor) | `kube-lsp logs --file $ZED_FILE --line $ZED_ROW` | Follows logs of the Pod or workload under the cursor. Workloads use their `matchLabels`, so every pod is followed, not just one |
-| Kubernetes: Stream logs… | `kube-lsp logs` | Pick a pod or workload from the cluster, then follow its logs |
-| Kubernetes: Use default kubeconfig | `kube-lsp reset-session` | Clears the selection |
-| Kubernetes: Connection status | `kube-lsp status` | Shows the session, the active context and the server version |
-
-With unsaved edits, "resource under cursor" still means what you see: the
-language server tells the task which resource is on which lines.
-
-The same commands work from any terminal, e.g.
-`kube-lsp select-kubeconfig ~/.kube/staging.yaml --context staging`.
-
-For a fixed setup per project, put `kubeconfig`/`context` in the project's
-`.zed/settings.json` under `lsp.kube-lsp.initialization_options` and
-`context_servers.kubernetes.settings`.
-
-## Install
-
-The extension finds `kube-lsp` in this order:
-
-1. The `binary.path` / `command.path` setting
-2. The latest [GitHub release](https://github.com/StrongTheDev/kubernetes-zed-extension/releases),
-   downloaded automatically for your platform (macOS, Linux musl and Windows,
-   each on x86_64 and arm64). Offline, the last downloaded one
-3. `kube-lsp` on PATH
-
-The language server and the Agent's context server always get the same one, and
-so do the tasks. `kubectl` must be on PATH.
-
-For development, install the extension with "zed: install dev extension" and
-point both settings at your build (a build on PATH is only the last resort):
+`kube-lsp` also has an MCP server that lets Zed's Agent list, describe, explain
+and read logs of anything in the cluster, and (unless read-only) apply, delete,
+scale and restart. Zed no longer accepts MCP servers in extensions, so add it
+yourself in your settings:
 
 ```jsonc
-"lsp": { "kube-lsp": { "binary": { "path": "…/kube-lsp" } } },
-"context_servers": { "kubernetes": { "command": { "path": "…/kube-lsp", "args": ["mcp"] } } }
-```
-
-### Releasing kube-lsp
-
-[`.github/workflows/kube-lsp.yml`](.github/workflows/kube-lsp.yml) runs clippy and
-tests, then builds all six targets (with caching) on every push or PR that touches
-`kube-lsp/`. The archives are uploaded as workflow artifacts. On `main`, if the
-version in `kube-lsp/Cargo.toml` has no `kube-lsp-v<version>` release yet, the
-workflow publishes that release with the archives attached. **To ship a new
-binary, bump the version.** Pushes without a bump only produce artifacts.
-
-Optional settings (`~/.config/zed/settings.json`, or `%APPDATA%\Zed\settings.json` on Windows):
-
-```jsonc
-{
-  "lsp": {
-    "kube-lsp": {
-      // "binary": { "path": "C:/tools/kube-lsp.exe" },
-      "initialization_options": {
-        "validateOnSave": true,
-        "schemaValidation": true,
-        "checkReferences": true,
-        "context": "",          // empty = current-context
-        "kubeconfig": "",
-        "namespace": ""         // empty = the context's namespace
-      }
-    }
-  },
-  "context_servers": {
-    "kubernetes": {
-      "settings": { "read_only": false, "context": "" }
-    }
+"context_servers": {
+  "kubernetes": {
+    // Windows: "C:/Users/<you>/AppData/Local/kube-lsp/bin/kube-lsp.exe"
+    "command": "/home/<you>/.local/state/kube-lsp/bin/kube-lsp",
+    "args": ["mcp"]   // add "--read-only" to hide the tools that change the cluster
   }
 }
 ```
 
-## Parity roadmap vs. JetBrains Kubernetes plugin
+That path is a copy of the helper the plugin keeps up to date. It appears after
+you have opened a YAML file once.
 
-| JetBrains feature | Status |
+## Settings
+
+All optional, under `lsp.kube-lsp.initialization_options` in your Zed settings
+(or a project's `.zed/settings.json`):
+
+| Setting | Default | |
+|---|---|---|
+| `codeActionIcons` | `true` | Emoji in code action titles; `false` uses a `K8S:` prefix |
+| `liveStatus` | `true` | Live status inlay hints |
+| `schemaValidation` | `true` | Checks against the cluster's schemas while typing |
+| `checkReferences` | `true` | Broken reference warnings |
+| `bestPractices` | `true` | Best-practice hints |
+| `ignoreChecks` | `[]` | Rules to turn off, e.g. `["resources", "readiness-probe"]`. All: `deprecated-api`, `image-tag`, `resources`, `readiness-probe`, `privileged`, `host-namespaces`, `run-as-root`, `capabilities`, `host-path`, `plaintext-secret` |
+| `validateOnSave` | `true` | Server-side dry run on save |
+| `kubeconfig` / `context` / `namespace` | | A fixed cluster for this project |
+| `kubectl` | `kubectl` | Path to kubectl |
+
+```jsonc
+"lsp": {
+  "kube-lsp": {
+    "initialization_options": { "ignoreChecks": ["readiness-probe"], "codeActionIcons": false }
+  }
+}
+```
+
+## Privacy
+
+- Schemas are fetched from your cluster and cached on disk, so completion and
+  validation also work offline for a cluster you have used before.
+- Results of actions (describe, logs, live YAML) are written to a private folder
+  (`%LOCALAPPDATA%\kube-lsp\output`, or `~/.local/state/kube-lsp/output`) and
+  deleted after a day. Going to the definition of a Secret that is only in the
+  cluster opens it with its values redacted.
+- A pasted kubeconfig is copied to a private file only while you use it.
+- Nothing is sent anywhere except to your cluster, and to GitHub to download the
+  helper.
+
+## Compared with the JetBrains plugin
+
+| JetBrains feature | Here |
 |---|---|
-| Field docs / quick documentation | ✅ hover (`kubectl explain`) |
-| Apply / delete / diff / dry-run from editor | ✅ code actions |
-| Describe, live YAML, events, logs | ✅ code actions → result buffer, ✅ MCP |
-| Schema validation incl. CRDs | ✅ while typing (OpenAPI v3), server-side dry-run on save |
-| Inspections (broken references, selectors, ports) | ✅ workspace + cluster |
-| Resource structure view | ✅ outline |
-| Live templates | ➡️ use [kubernetes-snippets](https://github.com/zed-kubernetes/kubernetes-snippets) |
-| Select / paste kubeconfig, switch context | ✅ code actions + prompt, shared with Agent tools |
-| Default namespace per session | ✅ code action, task, Agent tool |
-| Field completion (all fields, not just kind/apiVersion) | ✅ cluster OpenAPI v3, CRDs included |
-| Value completion (names of ConfigMaps, Secrets, …) | ⏳ next |
-| Go-to-definition between resources (selector → labels, configMapRef → ConfigMap) | ✅ workspace-wide, cluster fallback |
-| Find usages (ConfigMap → who mounts it), rename | ✅ workspace-wide |
-| Helm chart support (values navigation, `helm template` preview, lint) | ⏳ |
-| Kustomize (`kustomize build` preview, resource references) | ⏳ |
-| Cluster tree browser (Services tool window) | ❌ needs UI: companion GPUI app or Zed fork |
-| Interactive pod shell / port-forward manager | ⏳ via Zed tasks/terminal, then companion app |
-| Log streaming (follow) | ✅ task in Zed's terminal (all pods of a workload) |
+| Completion and validation, CRDs included | ✅ |
+| Quick documentation | ✅ hover |
+| Apply, delete, diff, dry-run | ✅ code actions |
+| Describe, live YAML, events, logs | ✅ code actions, tasks |
+| Scale, restart, rollback | ✅ code actions |
+| Inspections (references, selectors, ports, best practices) | ✅ |
+| Navigation, find usages, rename | ✅ |
+| Select or paste a kubeconfig, switch context, namespace | ✅ |
+| Live status of objects | ✅ inlay hints |
+| Log streaming, pod shell, port-forward | ✅ in Zed's terminal; port-forwards also in the background |
+| Structure view | ✅ outline |
+| Live templates | ➡️ [kubernetes-snippets](https://github.com/zed-kubernetes/kubernetes-snippets) |
+| Helm and Kustomize support | ⏳ planned |
+| Cluster browser (Services tool window) | ❌ Zed has no API for panels yet; the Agent tools cover some of it |
 
-## Layout
+## Troubleshooting
 
-```
-extension.toml        Zed manifest (language server, context server)
-src/lib.rs            WASM extension: finds or downloads kube-lsp, launches it
-kube-lsp/src/
-  main.rs             CLI entry: lsp | mcp | session commands | logs
-  lsp.rs              Language server
-  mcp.rs              MCP server
-  tree.rs             Positioned YAML tree for validation
-  schema.rs           OpenAPI v3: cache, completion, validation
-  refs.rs             Cross-resource references, usages, workspace index
-  checks.rs           Broken reference / selector / port warnings
-  cluster.rs          Cached cluster lookups for the checks
-  manifest.rs         kubectl input: namespace batching, Secret redaction
-  buffers.rs          Unsaved buffer outlines for tasks
-  install.rs          Task launcher + Zed tasks.json installer
-  kubectl.rs          kubectl wrapper (cluster/namespace selection, timeouts)
-  session.rs          Active cluster selection shared by LSP and MCP
-  cli.rs              select-kubeconfig / switch-context / set-namespace / logs / status
-  yaml.rs             Position-preserving manifest analysis
-zed/tasks.json        Command palette entries (Zed tasks)
-zed/keymap.json       Optional key bindings
-.github/workflows/    kube-lsp release builds, extension check
-examples/demo.yaml    Try hovers/actions here
-```
+- **Nothing happens in a YAML file**: check `kubectl get pods` works in your
+  shell, then look at the "Kubernetes" entry in `dev: open language server logs`.
+- **No live status**: turn on `inlay_hints` (step 4 above).
+- **Tasks are missing**: run the **Install command palette tasks** action again.
 
-Run the tests with `cargo test --manifest-path kube-lsp/Cargo.toml`.
+Want to build it yourself or contribute? See [DEVELOPMENT.md](DEVELOPMENT.md).
+
+Licensed under the [MIT license](LICENSE.txt).

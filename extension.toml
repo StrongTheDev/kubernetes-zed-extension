@@ -1,6 +1,6 @@
 id = "kubernetes-plugin"
 name = "Kubernetes Plugin"
-version = "0.2.0"
+version = "0.3.0"
 schema_version = 1
 authors = ["kubernetes plugin contributors"]
 description = "Unofficial Kubernetes support for Zed, aiming for parity with the JetBrains Kubernetes plugin. Read more in the README at the repo."
@@ -10,4 +10,3 @@ repository = "https://github.com/StrongTheDev/kubernetes-zed-extension"
 name = "Kubernetes"
 languages = ["YAML"]
 
-[context_servers.kubernetes]

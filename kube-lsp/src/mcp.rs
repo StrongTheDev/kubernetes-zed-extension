@@ -1,8 +1,8 @@
 //! Model Context Protocol server (stdio, newline-delimited JSON-RPC).
 //!
-//! Registered by the extension as the `kubernetes` context server, so Zed's
-//! Agent panel can browse and operate the cluster — the closest Zed equivalent
-//! of the JetBrains "Services" tool window today.
+//! Lets Zed's Agent panel (or any MCP client) browse and operate the cluster.
+//! The extension doesn't register it, since Zed no longer accepts MCP server
+//! extensions; users add `kube-lsp mcp` under `context_servers` themselves.
 
 use std::io::{BufRead, Write};
 

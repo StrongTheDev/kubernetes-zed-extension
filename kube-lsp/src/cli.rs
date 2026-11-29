@@ -1,4 +1,4 @@
-//! Interactive subcommands meant to be run as Zed tasks (they appear in the
+//! Interactive session subcommands meant to be run as Zed tasks (they appear in the
 //! command palette under `task: spawn`). They run in Zed's terminal, so they
 //! can prompt; the selection is written to the shared session that the
 //! language server and the MCP server read on every kubectl call.
@@ -75,113 +75,6 @@ pub fn set_namespace(kubectl: &Kubectl, name: Option<String>) -> Result<(), Stri
     Ok(())
 }
 
-pub struct LogsOptions {
-    pub target: Option<String>,
-    pub file: Option<String>,
-    pub line: Option<usize>,
-    pub namespace: Option<String>,
-    pub container: Option<String>,
-    pub tail: u32,
-}
-
-/// `kube-lsp logs` — follows logs in the terminal until Ctrl+C.
-///
-/// The target comes from (in order) `--file/--line` (the resource under the
-/// cursor, via Zed task variables), a positional `pod` / `kind/name`, or an
-/// interactive menu of pods and workloads.
-pub fn logs(kubectl: &Kubectl, opts: LogsOptions) -> Result<(), String> {
-    let (selector, namespace, label) = if let (Some(file), Some(line)) = (&opts.file, opts.line) {
-        target_from_file(file, line)?
-    } else if let Some(t) = &opts.target {
-        (vec![crate::kubectl::safe_arg(t, "target")?], opts.namespace.clone(), t.clone())
-    } else {
-        pick_workload(kubectl, opts.namespace.as_deref())?
-    };
-    let namespace = namespace.or(opts.namespace);
-
-    let mut args: Vec<String> = vec!["logs".into()];
-    args.extend(selector);
-    args.extend([
-        "--follow".into(),
-        format!("--tail={}", opts.tail),
-        "--prefix".into(),
-        "--max-log-requests=20".into(),
-    ]);
-    match &opts.container {
-        Some(c) => args.extend(["--container".into(), crate::kubectl::safe_arg(c, "container")?]),
-        None => args.push("--all-containers=true".into()),
-    }
-    if let Some(ns) = &namespace {
-        args.extend(["--namespace".into(), crate::kubectl::safe_arg(ns, "namespace")?]);
-    }
-    let ns_label = namespace.unwrap_or_else(|| kubectl.effective_namespace());
-    println!("Following logs of {label} in {ns_label} ({}). Ctrl+C to stop.\n", kubectl.current_context());
-    let code = kubectl.exec_interactive(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
-    if code != 0 {
-        return Err(format!("kubectl exited with status {code}"));
-    }
-    Ok(())
-}
-
-pub const WORKLOADS: &[&str] = &["Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "Job"];
-
-/// `(kubectl logs selector args, namespace, label)` for the resource at
-/// 1-based `line` of a manifest file.
-fn target_from_file(file: &str, line: usize) -> Result<(Vec<String>, Option<String>, String), String> {
-    let resources = crate::buffers::load(std::path::Path::new(file))?;
-    let line = line.saturating_sub(1);
-    let doc =
-        resources.into_iter().find(|r| (r.start..r.end).contains(&line)).ok_or("the cursor is not inside a resource")?;
-    let kind = doc.kind.clone().ok_or("the resource under the cursor has no kind")?;
-    let name = doc.name.clone().ok_or("the resource under the cursor has no metadata.name")?;
-    let label = format!("{kind}/{name}");
-    let selector = if kind == "Pod" {
-        vec![format!("pod/{}", crate::kubectl::safe_arg(&name, "name")?)]
-    } else if WORKLOADS.contains(&kind.as_str()) {
-        // A label selector follows every pod, not just the one kubectl would pick.
-        let labels = &doc.labels;
-        if labels.is_empty() {
-            vec![format!("{}/{name}", kind.to_lowercase())]
-        } else {
-            vec!["--selector".into(), labels.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(",")]
-        }
-    } else {
-        return Err(format!("{label} has no logs; put the cursor on a Pod or workload ({})", WORKLOADS.join(", ")));
-    };
-    Ok((selector, doc.namespace.clone(), label))
-}
-
-fn pick_workload(kubectl: &Kubectl, namespace: Option<&str>) -> Result<(Vec<String>, Option<String>, String), String> {
-    let mut args = vec!["get", "pods,deployments,statefulsets,daemonsets,jobs", "-o", "name"];
-    if let Some(ns) = namespace {
-        args.extend(["--namespace", ns]);
-    }
-    let names: Vec<String> = kubectl.run(&args, None)?.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
-    if names.is_empty() {
-        return Err(format!("no pods or workloads in namespace {}", namespace.map(String::from).unwrap_or_else(|| kubectl.effective_namespace())));
-    }
-    let chosen = choose(&names, None, &format!("Workloads in {}", kubectl.current_context()))?;
-    if chosen.starts_with("pod/") {
-        return Ok((vec![chosen.clone()], namespace.map(String::from), chosen));
-    }
-    // Follow all of a workload's pods via its selector.
-    let mut sel_args = vec!["get", chosen.as_str(), "-o", "jsonpath={.spec.selector.matchLabels}"];
-    if let Some(ns) = namespace {
-        sel_args.extend(["--namespace", ns]);
-    }
-    let labels: Option<String> = kubectl
-        .run(&sel_args, None)
-        .ok()
-        .and_then(|j| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&j).ok())
-        .map(|m| m.iter().filter_map(|(k, v)| v.as_str().map(|v| format!("{k}={v}"))).collect::<Vec<_>>().join(","))
-        .filter(|s| !s.is_empty());
-    let selector = match labels {
-        Some(l) => vec!["--selector".into(), l],
-        None => vec![chosen.clone()],
-    };
-    Ok((selector, namespace.map(String::from), chosen))
-}
-
 /// `kube-lsp reset-session`
 pub fn reset(kubectl: &Kubectl) -> Result<(), String> {
     session::clear().map_err(|e| e.to_string())?;
@@ -210,7 +103,7 @@ fn activate(kubectl: &Kubectl, new: Session) -> Result<(), String> {
     session::save(&new).map_err(|e| e.to_string())?;
     println!("Selected {}.", new.describe());
     match kubectl.server_version() {
-        Ok(v) => println!("Connected (server {v}). Zed's Kubernetes actions and Agent tools now use this cluster."),
+        Ok(v) => println!("Connected (server {v}). Zed's Kubernetes actions (and the Agent tools, if set up) now use this cluster."),
         Err(e) => println!(
             "Saved, but the cluster is not reachable right now:\n  {}",
             e.lines().next().unwrap_or_default()
@@ -220,7 +113,7 @@ fn activate(kubectl: &Kubectl, new: Session) -> Result<(), String> {
 }
 
 /// Numbered terminal menu; Enter picks the default.
-fn choose(options: &[String], default: Option<&str>, title: &str) -> Result<String, String> {
+pub fn choose(options: &[String], default: Option<&str>, title: &str) -> Result<String, String> {
     match options {
         [] => return Err("no contexts defined".into()),
         [only] => return Ok(only.clone()),

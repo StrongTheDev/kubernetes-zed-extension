@@ -62,8 +62,20 @@ pub fn reference_at(lines: &[&str], doc: &Doc, line: usize) -> Option<Reference>
     if value.is_empty() {
         return None;
     }
-    let sibling =
-        |k: &str| yaml::siblings(lines, doc, line).into_iter().find(|(key, _)| key == k).map(|(_, v)| v);
+    let (kind, namespace) = named_kind_at(lines, doc, line)?;
+    Some(Reference::Named { kind, name: value, namespace })
+}
+
+/// The kind (and namespace) of object that the value on `line` names, if
+/// it is a reference field. Works while the value is still empty.
+pub fn named_kind_at(lines: &[&str], doc: &Doc, line: usize) -> Option<(String, Option<String>)> {
+    let (_, key, _) = yaml::key_of(lines[line])?;
+    let path = yaml::key_path(lines, doc.start, line);
+    let parent = path.len().checked_sub(2).map(|i| path[i].as_str()).unwrap_or("");
+    let ns = doc.namespace.clone();
+    let sibling = |k: &str| {
+        yaml::siblings(lines, doc, line).into_iter().find(|(key, _)| key == k).map(|(_, v)| v).filter(|v| !v.is_empty())
+    };
     let kind: String = match (parent, key) {
         ("configMapRef" | "configMapKeyRef" | "configMap", "name") => "ConfigMap".into(),
         ("secretRef" | "secretKeyRef" | "imagePullSecrets", "name") => "Secret".into(),
@@ -89,7 +101,7 @@ pub fn reference_at(lines: &[&str], doc: &Doc, line: usize) -> Option<Reference>
     } else {
         ns
     };
-    Some(Reference::Named { kind, name: value, namespace })
+    Some((kind, namespace))
 }
 
 /// A value's place in a file (byte columns).

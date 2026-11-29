@@ -1,0 +1,157 @@
+# Developing the Kubernetes plugin
+
+## How it fits together
+
+| Part | Where | What it does |
+|---|---|---|
+| **Zed extension** (WASM) | repo root (`extension.toml`, `src/lib.rs`) | Registers the `kube-lsp` language server for YAML. Downloads the helper from GitHub releases and launches it |
+| **`kube-lsp`** (native) | [`kube-lsp/`](kube-lsp) | One binary. `kube-lsp lsp` is the language server, `kube-lsp mcp` the MCP server, and the other subcommands are what the Zed tasks run. Everything talks to the cluster through `kubectl` |
+
+Shelling out to `kubectl` instead of linking a Kubernetes client means every auth
+plugin and kubeconfig layout that works in the terminal works here too.
+
+### Finding the binary
+
+The extension looks for `kube-lsp` in this order:
+
+1. `lsp.kube-lsp.binary.path` from settings
+2. The latest GitHub release for the platform (macOS, Linux musl and Windows, on
+   x86_64 and arm64), downloaded into the extension's work directory. Offline, the
+   newest one downloaded before
+3. `kube-lsp` on PATH
+
+The path handed to Zed is relative to the work directory on purpose: Zed joins it
+onto that directory, and an absolute path seen from WASM (`/C:/…`) isn't one
+Windows understands.
+
+### The launcher and the tasks
+
+Tasks can't see the extension's versioned download directory. So whenever the
+language server starts it copies itself to a fixed path
+(`%LOCALAPPDATA%\kube-lsp\bin\kube-lsp.exe`, `~/.local/state/kube-lsp/bin/kube-lsp`).
+On Windows a running copy is locked, so it is renamed aside as `old-<pid>` and
+deleted later.
+
+The **Install command palette tasks** code action (and `kube-lsp install-tasks`)
+merges [`zed/tasks.json`](zed/tasks.json) into Zed's user `tasks.json`, pointing
+`command` at the launcher. The merge keeps comments, other tasks and fields the
+user changed; it only adds missing tasks and repoints `command`. The template is
+compiled in with `include_str!`, so new tasks ship with a new binary and the action
+reappears as **Update**.
+
+### Session
+
+The cluster chosen in the editor or a task is stored in `kube-lsp/session.json`
+in the state directory, and every kubectl call reads it, so the editor, tasks and
+MCP server always agree. It is passed as `--kubeconfig/--context/--namespace`; the
+user's kubeconfig is never written.
+
+### Schemas
+
+Completion and validation use the cluster's OpenAPI v3 (`kubectl get --raw
+/openapi/v3`). Each group-version document is cached on disk under
+`openapi/<cluster hash>/`, keyed by the hash the server publishes. While typing
+only the cache is used; opening or saving a file may fetch.
+
+### Live status
+
+`textDocument/inlayHint` answers from a cache. Missing or older than 10 s entries
+wake a background thread that runs one `kubectl get <kind/name>… -o json
+--ignore-not-found` per namespace and sends `workspace/inlayHint/refresh` when
+something changed. It polls every 15 s (4 s while something shows `⟳`) for
+documents whose hints were asked for in the last two minutes.
+
+## Layout
+
+```
+extension.toml        Zed manifest (language server)
+src/lib.rs            WASM extension: finds or downloads kube-lsp, launches it
+kube-lsp/src/
+  main.rs             CLI entry: lsp | mcp | session commands | terminal commands
+  lsp.rs              Language server
+  mcp.rs              MCP server
+  tree.rs             Positioned YAML tree for validation
+  schema.rs           OpenAPI v3: cache, completion, validation
+  refs.rs             Cross-resource references, usages, workspace index
+  checks.rs           Broken reference / selector / port warnings
+  lint.rs             Best-practice hints
+  status.rs           Live status summaries for inlay hints
+  secret.rs           Secret data <-> stringData conversion, base64
+  forward.rs          Background port-forwards started from the editor
+  terminal.rs         logs / shell / port-forward tasks
+  cluster.rs          Cached cluster lookups for the checks and completion
+  manifest.rs         kubectl input: namespace batching, Secret redaction
+  buffers.rs          Unsaved buffer outlines for tasks
+  install.rs          Task launcher + Zed tasks.json installer
+  kubectl.rs          kubectl wrapper (cluster/namespace selection, timeouts)
+  session.rs          Active cluster selection shared by everything
+  cli.rs              select-kubeconfig / switch-context / set-namespace / status
+  yaml.rs             Position-preserving manifest analysis
+zed/tasks.json        Command palette entries (Zed tasks)
+zed/keymap.json       Optional key bindings
+.github/workflows/    kube-lsp builds and releases, extension check, registry PR
+examples/demo.yaml    Try hovers and actions here
+```
+
+## Building and running
+
+```sh
+cargo test --manifest-path kube-lsp/Cargo.toml
+cargo clippy --manifest-path kube-lsp/Cargo.toml -- -D warnings
+cargo clippy --target wasm32-wasip2 -- -D warnings      # the extension
+```
+
+To try a local build in Zed:
+
+1. `zed: install dev extension` and pick the repository root.
+2. Point the extension at your build, since it otherwise downloads the release:
+
+   ```jsonc
+   "lsp": { "kube-lsp": { "binary": { "path": "/path/to/target/debug/kube-lsp" } } }
+   ```
+
+3. Restart the language server (`editor: restart language server`) after each build.
+   The language server logs are under `dev: open language server logs`.
+
+The subcommands run on their own too, which is handy for the task code:
+
+```sh
+kube-lsp logs deploy/web
+kube-lsp port-forward svc/web 8080:80
+kube-lsp shell --file app.yaml --line 12
+kube-lsp --help
+```
+
+For tests that must not touch your own setup, point the state at a temporary
+directory: `LOCALAPPDATA` (Windows) or `XDG_STATE_HOME` (elsewhere) moves the
+session, caches and launcher, `KUBE_LSP_ZED_TASKS` the tasks file, and `KUBECONFIG`
+a throwaway cluster such as one from `k3d cluster create`.
+
+## Releasing
+
+[`.github/workflows/kube-lsp.yml`](.github/workflows/kube-lsp.yml) runs clippy and
+the tests, then builds all six targets on every push or pull request that touches
+`kube-lsp/` or `zed/tasks.json`. On `main`, if the version in
+`kube-lsp/Cargo.toml` has no `kube-lsp-v<version>` release yet, it publishes that
+release with the archives. **To ship a new helper, bump that version.** The
+extension picks it up the next time Zed starts.
+
+The extension itself has its own version in `extension.toml` and `Cargo.toml`;
+[`release.yml`](.github/workflows/release.yml) opens the pull request to the
+extension registry.
+
+## Publishing checklist
+
+Zed's [publishing requirements](https://zed.dev/docs/extensions)
+in short, and where this extension stands:
+
+- The language server is downloaded, not bundled. ✅
+- No MCP server registration (Zed no longer accepts new MCP server extensions);
+  `kube-lsp mcp` is documented for manual setup instead. ✅
+- The extension (WASM) only touches its own work directory. The language server
+  is a separate program: it writes its state under `kube-lsp/` in the user's state
+  directory, and changes Zed's `tasks.json` only when the user runs the install
+  action.
+- The extension provides only a language server, so the guidelines suggest an ID
+  that says so (for example ending in `-lsp`).
+- Test the extension inside Zed at the commit you submit.

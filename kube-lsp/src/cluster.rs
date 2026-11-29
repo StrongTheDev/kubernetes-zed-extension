@@ -39,7 +39,13 @@ pub struct View<'a> {
 }
 
 impl View<'_> {
+    /// `kubectl get … -o name` output as a set of names.
     fn ask(&self, args: &[String]) -> Option<Names> {
+        // `configmap/web` or `deployment.apps/web`
+        self.ask_with(args, |out| out.lines().filter_map(|l| Some(l.trim().split_once('/')?.1.to_string())).collect())
+    }
+
+    fn ask_with(&self, args: &[String], parse: impl Fn(&str) -> HashSet<String>) -> Option<Names> {
         let identity = self.kubectl.identity();
         let default = self.kubectl.default_namespace().unwrap_or_default();
         let key = format!("{identity}|{default}|{}", args.join(" "));
@@ -56,9 +62,7 @@ impl View<'_> {
         }
         let out = self.kubectl.exec(&args.iter().map(String::as_str).collect::<Vec<_>>(), None);
         let answer = if out.success {
-            // `configmap/web` or `deployment.apps/web`
-            let names = out.stdout.lines().filter_map(|l| Some(l.trim().split_once('/')?.1.to_string()));
-            Some(Arc::new(names.collect::<HashSet<_>>()))
+            Some(Arc::new(parse(&out.stdout)))
         } else {
             if is_connectivity_error(&out.error_text()) {
                 self.cache.unreachable.lock().unwrap().insert(identity, Instant::now());
@@ -67,6 +71,21 @@ impl View<'_> {
         };
         self.cache.answers.lock().unwrap().insert(key, (Instant::now(), answer.clone()));
         answer
+    }
+}
+
+impl View<'_> {
+    /// Keys of a ConfigMap or Secret in the cluster. Only the keys are kept.
+    pub fn keys(&self, kind: &str, name: &str, namespace: Option<&str>) -> Option<Names> {
+        let args = vec!["get".into(), safe_arg(kind, "kind").ok()?.to_lowercase(), safe_arg(name, "name").ok()?, "-o".into(), "json".into()];
+        self.ask_with(&namespaced(args, namespace)?, |out| {
+            let object: serde_json::Value = serde_json::from_str(out).unwrap_or_default();
+            ["data", "binaryData"]
+                .iter()
+                .filter_map(|k| object[k].as_object())
+                .flat_map(|m| m.keys().cloned())
+                .collect()
+        })
     }
 }
 

@@ -2,14 +2,19 @@ mod buffers;
 mod checks;
 mod cli;
 mod cluster;
+mod forward;
 mod install;
 mod kubectl;
+mod lint;
 mod lsp;
 mod manifest;
 mod mcp;
 mod refs;
 mod schema;
+mod secret;
 mod session;
+mod status;
+mod terminal;
 mod tree;
 mod yaml;
 
@@ -30,9 +35,13 @@ USAGE:
     kube-lsp status
     kube-lsp install-tasks                                add these commands to Zed's tasks
 
-  Logs (streams until Ctrl+C):
+  In the terminal, until Ctrl+C (no target = pick from the cluster):
     kube-lsp logs [POD | KIND/NAME] [--namespace NS] [--container C] [--tail N]
-    kube-lsp logs --file PATH --line N      resource under the cursor ($ZED_FILE/$ZED_ROW)
+        follows every pod of a workload, new ones included, and reconnects
+    kube-lsp shell [POD | KIND/NAME] [--namespace NS] [--container C]
+    kube-lsp port-forward [POD | KIND/NAME] [PORT | LOCAL:REMOTE ...] [--namespace NS]
+
+  For the resource under the cursor, add `--file PATH --line N` ($ZED_FILE/$ZED_ROW).
 ";
 
 fn main() {
@@ -42,7 +51,7 @@ fn main() {
     let mut read_only = false;
     let mut positional: Option<String> = None;
     let mut namespace: Option<String> = None;
-    let mut logs = cli::LogsOptions { target: None, file: None, line: None, namespace: None, container: None, tail: 200 };
+    let mut term = terminal::Options::default();
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -51,16 +60,17 @@ fn main() {
             "--kubeconfig" => kubectl.kubeconfig = args.next(),
             "--kubectl" => kubectl.bin = args.next().unwrap_or(kubectl.bin),
             "--namespace" | "-n" => namespace = args.next(),
-            "--file" => logs.file = args.next(),
-            "--line" => logs.line = args.next().and_then(|l| l.parse().ok()),
-            "--container" | "-c" => logs.container = args.next(),
-            "--tail" => logs.tail = args.next().and_then(|t| t.parse().ok()).unwrap_or(logs.tail),
+            "--file" => term.file = args.next(),
+            "--line" => term.line = args.next().and_then(|l| l.parse().ok()),
+            "--container" | "-c" => term.container = args.next(),
+            "--tail" => term.tail = args.next().and_then(|t| t.parse().ok()),
             "--stdio" => {} // passed by some clients; stdio is the only transport
             "-h" | "--help" => {
                 println!("{USAGE}");
                 return;
             }
             _ if (arg == "-" || !arg.starts_with('-')) && positional.is_none() => positional = Some(arg),
+            _ if !arg.starts_with('-') && mode == "port-forward" => term.rest.push(arg),
             _ => {
                 eprintln!("unknown argument: {arg}\n\n{USAGE}");
                 std::process::exit(2);
@@ -87,10 +97,18 @@ fn main() {
             cli::switch_context(&kubectl, choice)
         }
         "set-namespace" => cli::set_namespace(&kubectl, positional.or(namespace)),
-        "logs" => {
-            logs.target = positional;
-            logs.namespace = namespace;
-            cli::logs(&kubectl, logs)
+        "logs" | "shell" | "port-forward" => {
+            if term.file.is_some() {
+                // The target comes from the file, so a lone positional is a port.
+                term.rest.splice(0..0, positional.take());
+            }
+            term.target = positional;
+            term.namespace = namespace;
+            match mode.as_str() {
+                "logs" => terminal::logs(&kubectl, term),
+                "shell" => terminal::shell(&kubectl, term),
+                _ => terminal::port_forward(&kubectl, term),
+            }
         }
         "install-tasks" => install::install_tasks().map(|message| println!("{message}")),
         "reset-session" => cli::reset(&kubectl),

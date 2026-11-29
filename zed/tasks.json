@@ -44,6 +44,38 @@
     "reveal": "always"
   },
   {
+    "label": "Kubernetes: Shell into pod (resource under cursor)",
+    "command": "kube-lsp",
+    "args": ["shell", "--file", "$ZED_FILE", "--line", "$ZED_ROW"],
+    "use_new_terminal": true,
+    "allow_concurrent_runs": true,
+    "reveal": "always"
+  },
+  {
+    "label": "Kubernetes: Shell into pod…",
+    "command": "kube-lsp",
+    "args": ["shell"],
+    "use_new_terminal": true,
+    "allow_concurrent_runs": true,
+    "reveal": "always"
+  },
+  {
+    "label": "Kubernetes: Port-forward (resource under cursor)",
+    "command": "kube-lsp",
+    "args": ["port-forward", "--file", "$ZED_FILE", "--line", "$ZED_ROW"],
+    "use_new_terminal": true,
+    "allow_concurrent_runs": true,
+    "reveal": "always"
+  },
+  {
+    "label": "Kubernetes: Port-forward…",
+    "command": "kube-lsp",
+    "args": ["port-forward"],
+    "use_new_terminal": true,
+    "allow_concurrent_runs": true,
+    "reveal": "always"
+  },
+  {
     "label": "Kubernetes: Use default kubeconfig",
     "command": "kube-lsp",
     "args": ["reset-session"],

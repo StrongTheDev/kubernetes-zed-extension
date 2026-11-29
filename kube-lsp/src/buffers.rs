@@ -22,21 +22,31 @@ pub struct Resource {
     pub namespace: Option<String>,
     /// `spec.selector.matchLabels`.
     pub labels: Vec<(String, String)>,
+    /// Container ports of a Pod or workload, ports of a Service.
+    pub ports: Vec<u16>,
     pub start: usize,
     pub end: usize,
 }
 
 pub fn outline(text: &str) -> Vec<Resource> {
     let lines = yaml::lines(text);
+    let has_ports = |k: Option<&str>| k.is_some_and(|k| k == "Pod" || k == "Service" || crate::terminal::WORKLOADS.contains(&k));
     yaml::parse(&lines)
         .iter()
         .map(|d| Resource {
+            ports: if has_ports(d.kind.as_deref()) {
+                let entries = crate::refs::scan("", &d.text(&lines)).entries;
+                let ports = entries.into_iter().next().map(|e| e.ports).unwrap_or_default();
+                ports.into_iter().filter_map(|(_, p)| u16::try_from(p?).ok()).collect()
+            } else {
+                Vec::new()
+            },
             kind: d.kind.clone(),
             name: d.name.clone(),
             namespace: d.namespace.clone(),
             // Only these have logs, and scanning every CRD would be slow.
             labels: match d.kind.as_deref() {
-                Some(k) if crate::cli::WORKLOADS.contains(&k) => {
+                Some(k) if crate::terminal::WORKLOADS.contains(&k) => {
                     yaml::pairs_under(&lines, d, &["spec", "selector", "matchLabels"])
                 }
                 _ => Vec::new(),
@@ -69,7 +79,7 @@ pub fn record(file: &Path, text: &str) {
         .map(|r| {
             json!({
                 "kind": r.kind, "name": r.name, "namespace": r.namespace,
-                "labels": r.labels, "start": r.start, "end": r.end
+                "labels": r.labels, "ports": r.ports, "start": r.start, "end": r.end
             })
         })
         .collect();
@@ -109,6 +119,7 @@ fn decode(text: &str) -> Option<Vec<Resource>> {
                     .iter()
                     .map(|p| Some((p[0].as_str()?.to_string(), p[1].as_str()?.to_string())))
                     .collect::<Option<_>>()?,
+                ports: v["ports"].as_array().map(|a| a.iter().filter_map(|p| u16::try_from(p.as_u64()?).ok()).collect()).unwrap_or_default(),
                 start: v["start"].as_u64()? as usize,
                 end: v["end"].as_u64()? as usize,
             })

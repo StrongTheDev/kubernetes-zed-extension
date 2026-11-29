@@ -3,7 +3,7 @@
 //! Zed keeps the `kube-lsp` it downloads in a versioned directory that tasks
 //! cannot refer to. So the language server copies itself to one fixed path
 //! (the *launcher*) whenever it starts, and `install-tasks` writes Zed task
-//! entries that call that path. Editor, Agent and tasks then run one build
+//! entries that call that path. The editor, tasks and the MCP server then run one build
 //! without anything having to be on PATH.
 
 use std::path::{Path, PathBuf};
