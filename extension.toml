@@ -1,9 +1,9 @@
-id = "kubernetes"
-name = "Kubernetes"
-version = "0.1.0"
+id = "kubernetes-plugin"
+name = "Kubernetes Plugin"
+version = "0.2.0"
 schema_version = 1
-authors = ["kubernetes-zed-extension contributors"]
-description = "Kubernetes support for Zed: field completion and validation from your cluster's schemas, kubectl explain on hover, apply/diff/delete/describe/logs code actions, go to definition, find usages, rename, broken reference warnings, log streaming, per-session cluster selection, and an MCP server so the Agent can browse your cluster."
+authors = ["kubernetes plugin contributors"]
+description = "Unofficial Kubernetes support for Zed, aiming for parity with the JetBrains Kubernetes plugin. Read more in the README at the repo."
 repository = "https://github.com/StrongTheDev/kubernetes-zed-extension"
 
 [language_servers.kube-lsp]

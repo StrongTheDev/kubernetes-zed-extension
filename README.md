@@ -1,4 +1,18 @@
-# Kubernetes for Zed
+# Kubernetes plugin for Zed
+```md This is an intentional markdown block
+Features: 
+- Field completion and validation from your cluster's schemas
+- kubectl explain on hover, apply/diff/delete/describe/logs code actions
+- go to definition
+- find usages
+- rename
+- broken reference warnings
+- log streaming
+- per-session cluster selection
+- and an MCP server so the Agent can browse your cluster.
+```
+
+---
 
 Kubernetes tooling for [Zed](https://zed.dev), aiming at feature parity with the
 JetBrains Kubernetes plugin. It has two parts:
