@@ -10,7 +10,9 @@ Features:
 - find usages
 - rename
 - broken reference warnings
+- Kustomize: completion and checks in kustomization files, build preview, diff and apply
 - log streaming, pod shells and port-forwarding in the terminal
+- open k9s or Headlamp on the cluster you picked
 - per-session cluster selection
 - and an MCP server so the Agent can browse your cluster.
 ```
@@ -76,6 +78,35 @@ extension. The two work side by side.
   Renaming changes your files only; delete the old object from the cluster yourself.
 - **Outline** of every object in the file.
 
+### Kustomize
+
+In a `kustomization.yaml` (or a `kind: Component`):
+
+- **Completion** of its fields with their documentation, and of file and folder
+  names under `resources`, `components`, `patches`, generator `files` and the like.
+- **Checks**: unknown fields, paths that don't exist (with a "did you mean"), a
+  folder without a kustomization where one is needed, and deprecated fields such
+  as `bases`, `commonLabels` and `patchesStrategicMerge`.
+- **Go to definition** (`F12`) on a path opens that file, or the folder's
+  kustomization.
+- **Code actions**: 🧱 Preview kustomize build (opens the output in a new tab),
+  🧪 Dry-run, 🔍 Diff against cluster, 🚀 Apply and 🗑️ Delete. They use
+  `kubectl kustomize`, so nothing else needs installing, and they read the files
+  from disk: save your changes first.
+
+### Helm charts
+
+Install the [Helm](https://github.com/cabrinha/helm.zed) extension for chart
+templates. Zed opens files in a chart's `templates/` folder as YAML until you map
+them to Helm, so add this to your settings:
+
+```jsonc
+"file_types": { "Helm": ["**/templates/**/*.yaml", "**/templates/**/*.yml", "**/templates/**/*.tpl"] }
+```
+
+Without that mapping this plugin still leaves chart templates alone: it doesn't
+report Go template syntax as errors or offer cluster actions there.
+
 ### Code actions (`ctrl-.`)
 
 On the object under the cursor:
@@ -110,6 +141,8 @@ Run them with `task: spawn` once the tasks are installed (step 3 above):
 | Kubernetes: Shell into pod (resource under cursor) | Opens `bash` (or `sh`) in a pod of the resource, asking which pod and container when there are several |
 | Kubernetes: Port-forward (resource under cursor) | Forwards the resource's ports to `localhost`, reconnecting when the pod behind it is replaced |
 | Kubernetes: Stream logs… · Shell into pod… · Port-forward… | The same, picking the target from the cluster |
+| Kubernetes: Open k9s | Opens [k9s](https://k9scli.io) on the cluster and namespace you picked. The "resource under cursor" variant opens the view for its kind |
+| Kubernetes: Open Headlamp | Opens the [Headlamp](https://headlamp.dev) desktop app with the kubeconfig you picked |
 | Kubernetes: Select kubeconfig… | Opens a file dialog, then asks for the context |
 | Kubernetes: Switch context… · Set default namespace… | Menus in the terminal |
 | Kubernetes: Use default kubeconfig · Connection status | |
@@ -117,6 +150,12 @@ Run them with `task: spawn` once the tasks are installed (step 3 above):
 "Under the cursor" means what you see, even with unsaved edits.
 [`zed/keymap.json`](zed/keymap.json) has optional key bindings, for example
 `ctrl-alt-l` for logs and `ctrl-alt-s` for a shell.
+
+k9s and Headlamp are not included: install them yourself (`winget install
+Derailed.k9s`, `brew install derailed/k9s/k9s`; `winget install Headlamp.Headlamp`,
+`brew install --cask headlamp`, `flatpak install io.kinvolk.Headlamp`). If one is
+missing, the task tells you how to install it. Headlamp installed somewhere
+unusual? Set `KUBE_LSP_HEADLAMP` to its path in the task's `env`.
 
 ## Choosing a cluster
 
@@ -170,7 +209,7 @@ All optional, under `lsp.kube-lsp.initialization_options` in your Zed settings
 | `schemaValidation` | `true` | Checks against the cluster's schemas while typing |
 | `checkReferences` | `true` | Broken reference warnings |
 | `bestPractices` | `true` | Best-practice hints |
-| `ignoreChecks` | `[]` | Rules to turn off, e.g. `["resources", "readiness-probe"]`. All: `deprecated-api`, `image-tag`, `resources`, `readiness-probe`, `privileged`, `host-namespaces`, `run-as-root`, `capabilities`, `host-path`, `plaintext-secret` |
+| `ignoreChecks` | `[]` | Rules to turn off, e.g. `["resources", "readiness-probe"]`. All: `deprecated-api`, `image-tag`, `resources`, `readiness-probe`, `privileged`, `host-namespaces`, `run-as-root`, `capabilities`, `host-path`, `plaintext-secret`, `kustomize-deprecated` |
 | `validateOnSave` | `true` | Server-side dry run on save |
 | `kubeconfig` / `context` / `namespace` | | A fixed cluster for this project |
 | `kubectl` | `kubectl` | Path to kubectl |
@@ -211,8 +250,9 @@ All optional, under `lsp.kube-lsp.initialization_options` in your Zed settings
 | Log streaming, pod shell, port-forward | ✅ in Zed's terminal; port-forwards also in the background |
 | Structure view | ✅ outline |
 | Live templates | ➡️ [kubernetes-snippets](https://github.com/zed-kubernetes/kubernetes-snippets) |
-| Helm and Kustomize support | ⏳ planned |
-| Cluster browser (Services tool window) | ❌ Zed has no API for panels yet; the Agent tools cover some of it |
+| Kustomize support | ✅ |
+| Helm support | ➡️ [Helm](https://github.com/cabrinha/helm.zed) extension |
+| Cluster browser (Services tool window) | ➡️ k9s or Headlamp, opened on your cluster by a task. Zed has no API for panels yet |
 
 ## Troubleshooting
 
@@ -220,6 +260,7 @@ All optional, under `lsp.kube-lsp.initialization_options` in your Zed settings
   shell, then look at the "Kubernetes" entry in `dev: open language server logs`.
 - **No live status**: turn on `inlay_hints` (step 4 above).
 - **Tasks are missing**: run the **Install command palette tasks** action again.
+- **No checks in a Helm template**: on purpose, see [Helm charts](#helm-charts).
 
 Want to build it yourself or contribute? See [DEVELOPMENT.md](DEVELOPMENT.md).
 

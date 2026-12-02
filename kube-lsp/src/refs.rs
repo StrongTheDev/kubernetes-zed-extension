@@ -186,8 +186,7 @@ pub fn port_number(node: &Node) -> Option<u32> {
 }
 
 fn is_kustomization(uri: &str, doc: &Doc) -> bool {
-    doc.kind.as_deref() == Some("Kustomization") && doc.api_version.as_deref().is_none_or(|v| v.starts_with("kustomize.config.k8s.io"))
-        || ["/kustomization.yaml", "/kustomization.yml", "/Kustomization"].iter().any(|f| uri.ends_with(f))
+    crate::kustomize::is_kustomization(uri, doc)
 }
 
 pub fn scan(uri: &str, text: &str) -> Contents {
@@ -551,7 +550,9 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
         let name = name.to_string_lossy();
         let Ok(ft) = entry.file_type() else { continue };
         if ft.is_dir() {
-            if !name.starts_with('.') && !SKIP_DIRS.contains(&name.as_ref()) {
+            // Helm templates aren't manifests until rendered.
+            let chart_templates = name == "templates" && dir.join("Chart.yaml").is_file();
+            if !name.starts_with('.') && !SKIP_DIRS.contains(&name.as_ref()) && !chart_templates {
                 walk(&path, out);
             }
         } else if (name.ends_with(".yaml") || name.ends_with(".yml") || name == "Kustomization")

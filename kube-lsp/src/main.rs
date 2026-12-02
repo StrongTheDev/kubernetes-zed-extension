@@ -1,10 +1,13 @@
+mod apps;
 mod buffers;
 mod checks;
 mod cli;
 mod cluster;
 mod forward;
+mod helm;
 mod install;
 mod kubectl;
+mod kustomize;
 mod lint;
 mod lsp;
 mod manifest;
@@ -40,6 +43,8 @@ USAGE:
         follows every pod of a workload, new ones included, and reconnects
     kube-lsp shell [POD | KIND/NAME] [--namespace NS] [--container C]
     kube-lsp port-forward [POD | KIND/NAME] [PORT | LOCAL:REMOTE ...] [--namespace NS]
+    kube-lsp k9s [VIEW] [--namespace NS] [K9S FLAGS...]  k9s on the session's cluster
+    kube-lsp headlamp                                     the Headlamp app with the session's kubeconfig
 
   For the resource under the cursor, add `--file PATH --line N` ($ZED_FILE/$ZED_ROW).
 ";
@@ -71,6 +76,7 @@ fn main() {
             }
             _ if (arg == "-" || !arg.starts_with('-')) && positional.is_none() => positional = Some(arg),
             _ if !arg.starts_with('-') && mode == "port-forward" => term.rest.push(arg),
+            _ if mode == "k9s" => term.rest.push(arg),
             _ => {
                 eprintln!("unknown argument: {arg}\n\n{USAGE}");
                 std::process::exit(2);
@@ -110,6 +116,17 @@ fn main() {
                 _ => terminal::port_forward(&kubectl, term),
             }
         }
+        "k9s" => {
+            let opts = apps::Options {
+                view: positional,
+                file: term.file,
+                line: term.line,
+                namespace,
+                rest: term.rest,
+            };
+            apps::k9s(&kubectl, opts)
+        }
+        "headlamp" => apps::headlamp(&kubectl),
         "install-tasks" => install::install_tasks().map(|message| println!("{message}")),
         "reset-session" => cli::reset(&kubectl),
         "status" => cli::status(&kubectl),

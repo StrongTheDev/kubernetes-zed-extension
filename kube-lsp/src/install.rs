@@ -191,7 +191,7 @@ fn merge(src: &str, launcher: &Path) -> Result<Merged, String> {
 /// Keeps the template's key order (serde_json would sort keys).
 fn render_task(task: &Value, command: &Value) -> String {
     let mut out = format!("{{\n  \"label\": {},\n  \"command\": {command}", task["label"]);
-    for key in ["args", "use_new_terminal", "allow_concurrent_runs", "reveal"] {
+    for key in ["args", "use_new_terminal", "allow_concurrent_runs", "reveal", "hide"] {
         let Some(v) = task.get(key) else { continue };
         let rendered = match v.as_array() {
             Some(items) => format!("[{}]", items.iter().map(Value::to_string).collect::<Vec<_>>().join(", ")),

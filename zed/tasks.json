@@ -76,6 +76,31 @@
     "reveal": "always"
   },
   {
+    "label": "Kubernetes: Open k9s",
+    "command": "kube-lsp",
+    "args": ["k9s"],
+    "use_new_terminal": true,
+    "allow_concurrent_runs": true,
+    "reveal": "always"
+  },
+  {
+    "label": "Kubernetes: Open k9s (resource under cursor)",
+    "command": "kube-lsp",
+    "args": ["k9s", "--file", "$ZED_FILE", "--line", "$ZED_ROW"],
+    "use_new_terminal": true,
+    "allow_concurrent_runs": true,
+    "reveal": "always"
+  },
+  {
+    "label": "Kubernetes: Open Headlamp",
+    "command": "kube-lsp",
+    "args": ["headlamp"],
+    "use_new_terminal": true,
+    "allow_concurrent_runs": true,
+    "reveal": "always",
+    "hide": "on_success"
+  },
+  {
     "label": "Kubernetes: Use default kubeconfig",
     "command": "kube-lsp",
     "args": ["reset-session"],

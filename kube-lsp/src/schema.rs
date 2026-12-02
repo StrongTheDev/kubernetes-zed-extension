@@ -501,7 +501,7 @@ fn whole(text: &str, value: Plain) -> bool {
 }
 
 /// The most similar candidate, if it is plausibly a typo.
-fn closest<'a>(word: &str, candidates: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+pub fn closest<'a>(word: &str, candidates: impl Iterator<Item = &'a str>) -> Option<&'a str> {
     let lower = word.to_lowercase();
     candidates
         .map(|c| (distance(&lower, &c.to_lowercase()), c))

@@ -30,7 +30,7 @@ use crate::session::{self, Session};
 use crate::tree::{self, Pos};
 use crate::yaml::{self, Doc};
 use crate::cluster::Lookup;
-use crate::{buffers, checks, cluster, forward, lint, secret, status};
+use crate::{buffers, checks, cluster, forward, helm, kustomize, lint, secret, status};
 
 /// A code action on one resource. `{}` in the title is the resource label.
 struct Action {
@@ -73,6 +73,11 @@ const OTHER_COMMANDS: &[&str] = &[
     "kube.stopForward",
     "kube.decodeSecret",
     "kube.encodeSecret",
+    "kube.kustomizeBuild",
+    "kube.kustomizeDryRun",
+    "kube.kustomizeDiff",
+    "kube.kustomizeApply",
+    "kube.kustomizeDelete",
 ];
 
 /// Wait for a pause in typing before checking the document.
@@ -163,6 +168,8 @@ type KindEntry = (String, String);
 /// Server->client prompts awaiting the user's answer.
 enum Pending {
     Delete { batch: Batch, label: String },
+    /// Deletes what a kustomization builds.
+    DeleteKustomization { dir: PathBuf, helm: bool, label: String },
     /// Runs `args` when the user presses `button`.
     Confirm { button: String, args: Vec<String>, label: String },
     Scale { target: String, namespace: Vec<String>, label: String },
@@ -192,6 +199,8 @@ struct Server {
     live: Arc<Live>,
     /// Best-practice rules turned off in settings.
     ignored: Arc<Vec<String>>,
+    /// Said once that Helm templates are left to the Helm extension.
+    helm_noticed: std::sync::atomic::AtomicBool,
 }
 
 /// Live status for inlay hints, refreshed in the background while a
@@ -311,11 +320,12 @@ pub fn run(mut kubectl: Kubectl) -> Result<(), String> {
                 .collect(),
         ),
         live: Arc::new(Live { store: Default::default(), watched: Default::default(), wake: Mutex::new(wake) }),
+        helm_noticed: Default::default(),
     };
     let can_refresh = init["capabilities"]["workspace"]["inlayHint"]["refreshSupport"] == true;
     watch_live(server.client.clone(), server.kubectl.clone(), server.live.clone(), wake_rx, can_refresh);
 
-    for rule in server.ignored.iter().filter(|r| !lint::RULES.contains(&r.as_str())) {
+    for rule in server.ignored.iter().filter(|r| !lint::RULES.contains(&r.as_str()) && *r != kustomize::DEPRECATED_RULE) {
         server.client.log(format!("ignoreChecks: unknown rule `{rule}` (known: {})", lint::RULES.join(", ")));
     }
     let client = server.client.clone();
@@ -410,6 +420,27 @@ impl Server {
                     let ctx = kubectl.current_context();
                     match run_batch(&kubectl, &["delete", "-f", "-"], &batch) {
                         Ok(out) => client.show(3, format!("[{ctx}] {}", out.trim())),
+                        Err(e) => client.show(1, format!("[{ctx}] delete {label} failed: {e}")),
+                    }
+                    live.nudge();
+                });
+            }
+            Pending::DeleteKustomization { dir, helm, label } if choice == "Delete" => {
+                std::thread::spawn(move || {
+                    let ctx = kubectl.current_context();
+                    let result = kustomize::build(&kubectl, &dir, helm).and_then(|built| {
+                        let lines = yaml::lines(&built);
+                        let docs = yaml::parse(&lines);
+                        let objects: Vec<&Doc> = docs.iter().filter(|d| d.is_cluster_object(&lines)).collect();
+                        let mut done = String::new();
+                        for batch in manifest::batches(kubectl.default_namespace().as_deref(), &lines, &objects) {
+                            done.push_str(&run_batch(&kubectl, &["delete", "--ignore-not-found", "-f", "-"], &batch)?);
+                        }
+                        Ok(done)
+                    });
+                    match result {
+                        Ok(out) if out.trim().is_empty() => client.show(3, format!("[{ctx}] nothing of {label} was in the cluster")),
+                        Ok(out) => client.show(3, format!("[{ctx}] {}", summarize(&out))),
                         Err(e) => client.show(1, format!("[{ctx}] delete {label} failed: {e}")),
                     }
                     live.nudge();
@@ -518,10 +549,15 @@ impl Server {
     /// opened) allows calls to the cluster; otherwise only cached data is used.
     fn publish(&self, uri: &str, saved: bool) {
         let Some(text) = self.documents.get(uri).cloned() else { return };
+        if let Some(path) = uri_to_path(uri).filter(|p| helm::is_chart_file(p)) {
+            return self.notice_helm(&path);
+        }
         let known = self.generations.lock().unwrap().contains_key(uri);
         let is_manifest = {
             let lines = yaml::lines(&text);
-            yaml::parse(&lines).iter().any(|d| d.api_version.is_some() || d.kind.is_some())
+            yaml::parse(&lines)
+                .iter()
+                .any(|d| d.api_version.is_some() || d.kind.is_some() || kustomize::is_kustomization(uri, d))
         };
         if !is_manifest && !known {
             return; // Not a Kubernetes manifest; stay out of the way.
@@ -606,6 +642,23 @@ impl Server {
         });
     }
 
+    /// Chart templates open as YAML unless mapped to the Helm language; say
+    /// once why they get no checks here.
+    fn notice_helm(&self, path: &std::path::Path) {
+        if helm::chart_root(path).is_none() || self.helm_noticed.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let file = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        self.client.show(
+            3,
+            format!(
+                "Kubernetes: {file} is a Helm chart template, so it isn't checked against the cluster. \
+                 For Helm support, install the Helm extension and map chart templates to it \
+                 (\"file_types\": {{ \"Helm\": [\"**/templates/**/*.yaml\"] }})."
+            ),
+        );
+    }
+
     // -- hover ---------------------------------------------------------------
 
     fn hover(&self, id: RequestId, p: &Value) {
@@ -618,6 +671,10 @@ impl Server {
         let Some((_, doc)) = yaml::doc_at(&docs, line) else {
             return self.client.respond(id, Value::Null);
         };
+        if kustomize::is_kustomization(p["textDocument"]["uri"].as_str().unwrap_or_default(), doc) {
+            let result = kustomization_hover(&lines, doc, line);
+            return self.client.respond(id, result);
+        }
         let (Some(kind), Some(api)) = (doc.kind.clone(), doc.api_version.clone()) else {
             return self.client.respond(id, Value::Null);
         };
@@ -663,7 +720,7 @@ impl Server {
     // -- completion ----------------------------------------------------------
 
     fn completion(&self, id: RequestId, p: &Value) {
-        let Some((_, text)) = self.text(p) else {
+        let Some((uri, text)) = self.text(p) else {
             return self.client.respond(id, Value::Null);
         };
         let line_no = p["position"]["line"].as_u64().unwrap_or(0) as usize;
@@ -673,6 +730,11 @@ impl Server {
             return self.client.respond(id, Value::Null);
         };
         let prefix = &line[..byte_index(line, character)];
+        let docs = yaml::parse(&lines);
+        if let Some((_, doc)) = yaml::doc_at(&docs, line_no).filter(|(_, d)| kustomize::is_kustomization(&uri, d)) {
+            let result = kustomization_completion(&uri, &lines, doc, line_no, prefix.len());
+            return self.client.respond(id, result);
+        }
 
         let (field, value) = if let Some(v) = prefix.strip_prefix("kind:") {
             ("kind", v)
@@ -776,6 +838,10 @@ impl Server {
         let lines = yaml::lines(&text);
         let docs = yaml::parse(&lines);
         let Some((index, doc)) = yaml::doc_at(&docs, line) else { return json!([]) };
+        if uri_to_path(&uri).is_some_and(|p| helm::is_chart_file(&p)) {
+            return json!([]);
+        }
+        let kustomization = kustomize::is_kustomization(&uri, doc) && uri_to_path(&uri).is_some();
         let icons = self.options.icons;
         let title = |icon: &str, text: &str| if icons { format!("{icon} {text}") } else { format!("K8S: {text}") };
         let action = |cmd: &str, title: String, arg: i64| {
@@ -786,7 +852,7 @@ impl Server {
             })
         };
         let mut session_actions = Vec::new();
-        if doc.is_resource() {
+        if doc.is_resource() || kustomization {
             if !doc.is_kubeconfig() {
                 session_actions.push(action("kube.switchContext", title("☸️", "Switch cluster context…"), -1));
                 session_actions.push(action("kube.setNamespace", title("🏷️", "Set default namespace…"), -1));
@@ -800,7 +866,7 @@ impl Server {
             }
         }
         match install::task_state() {
-            _ if !doc.is_resource() => {}
+            _ if !doc.is_resource() && !kustomization => {}
             TaskState::Current => {}
             TaskState::Missing => {
                 session_actions.push(action("kube.installTasks", title("🧩", "Install command palette tasks"), -1));
@@ -814,6 +880,15 @@ impl Server {
             return Value::Array(session_actions);
         }
         let mut actions = Vec::new();
+        if kustomization {
+            actions.push(action("kube.kustomizeBuild", title("🧱", "Preview kustomize build"), -1));
+            actions.push(action("kube.kustomizeDryRun", title("🧪", "Dry-run kustomization (server)"), -1));
+            actions.push(action("kube.kustomizeDiff", title("🔍", "Diff kustomization against cluster"), -1));
+            actions.push(action("kube.kustomizeApply", title("🚀", "Apply kustomization"), -1));
+            actions.push(action("kube.kustomizeDelete", title("🗑️", "Delete kustomization's resources from cluster"), -1));
+            actions.extend(session_actions);
+            return Value::Array(actions);
+        }
         if let (Some(api), Some(line)) = (doc.api_version.as_deref(), api_version_line(&lines, doc)) {
             if let Some((_, Some(new))) = lint::removed_api(api, doc.kind.as_deref().unwrap_or_default()) {
                 let (start, end) = yaml::value_range(lines[line]).unwrap_or((0, 0));
@@ -903,6 +978,9 @@ impl Server {
         if command == "kube.useKubeconfig" {
             return self.use_kubeconfig(uri, &text);
         }
+        if let Some(verb) = command.strip_prefix("kube.kustomize") {
+            return self.kustomize(verb, uri, &text);
+        }
         let lines = yaml::lines(&text);
         let docs = yaml::parse(&lines);
         let selected: Vec<&Doc> = if index < 0 {
@@ -981,6 +1059,86 @@ impl Server {
         let (client, kubectl, live) = (self.client.clone(), self.kubectl.clone(), self.live.clone());
         std::thread::spawn(move || {
             run_command(&client, &kubectl, &command, &batches, doc.as_ref(), &label);
+            if command == "kube.apply" {
+                live.nudge();
+            }
+        });
+    }
+
+    // -- kustomize -------------------------------------------------------------
+
+    /// Builds the kustomization and previews, dry-runs, diffs, applies or
+    /// deletes the result. kustomize reads files from disk, so unsaved edits
+    /// in its folders must be saved first.
+    fn kustomize(&mut self, verb: &str, uri: &str, text: &str) {
+        let Some(dir) = uri_to_path(uri).and_then(|p| p.parent().map(std::path::Path::to_path_buf)) else {
+            return self.client.show(1, "Kubernetes: save the kustomization to a file first");
+        };
+        let lines = yaml::lines(text);
+        let docs = yaml::parse(&lines);
+        let root = docs.iter().find(|d| kustomize::is_kustomization(uri, d)).and_then(|d| tree::parse(&lines, d));
+        let helm = root.as_ref().is_some_and(kustomize::uses_helm);
+        let dirs = root.as_ref().map_or_else(|| dir.canonicalize().into_iter().collect(), |r| kustomize::local_dirs(&dir, r));
+        let normalize = |t: &str| t.replace("\r\n", "\n");
+        let mut unsaved: Vec<String> = self
+            .documents
+            .iter()
+            .filter_map(|(u, t)| {
+                let path = uri_to_path(u)?.canonicalize().ok()?;
+                let disk = std::fs::read_to_string(&path).ok()?;
+                (dirs.iter().any(|d| path.starts_with(d)) && normalize(&disk) != normalize(t))
+                    .then(|| path.file_name().map(|n| n.to_string_lossy().into_owned()))
+                    .flatten()
+            })
+            .collect();
+        if !unsaved.is_empty() {
+            unsaved.sort();
+            let files = unsaved.join(", ");
+            return self.client.show(2, format!("Kubernetes: save {files} first; kustomize reads the files from disk"));
+        }
+        let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let label = format!("kustomization {name}");
+        if verb == "Delete" {
+            let ctx = self.kubectl.current_context();
+            let id = self.client.request(
+                "window/showMessageRequest",
+                json!({
+                    "type": 2,
+                    "message": format!("Delete everything {label} builds from cluster context '{ctx}'?"),
+                    "actions": [{ "title": "Delete" }, { "title": "Cancel" }]
+                }),
+            );
+            self.pending.insert(id, Pending::DeleteKustomization { dir, helm, label });
+            return;
+        }
+        let command = match verb {
+            "Build" => "build",
+            "DryRun" => "kube.dryRun",
+            "Diff" => "kube.diff",
+            "Apply" => "kube.apply",
+            other => return self.client.show(1, format!("unknown command kube.kustomize{other}")),
+        };
+        let (client, kubectl, live) = (self.client.clone(), self.kubectl.clone(), self.live.clone());
+        std::thread::spawn(move || {
+            let ctx = kubectl.current_context();
+            let built = match kustomize::build(&kubectl, &dir, helm) {
+                Ok(b) => b,
+                Err(e) => return client.show(1, format!("Kubernetes: kustomize build of {name} failed: {e}")),
+            };
+            if command == "build" {
+                return match write_output("build", &name, "yaml", &built) {
+                    Ok(path) => client.open_document(&path),
+                    Err(e) => client.show(1, format!("could not write build output: {e}")),
+                };
+            }
+            let lines = yaml::lines(&built);
+            let docs = yaml::parse(&lines);
+            let objects: Vec<&Doc> = docs.iter().filter(|d| d.is_cluster_object(&lines)).collect();
+            if objects.is_empty() {
+                return client.show(2, format!("[{ctx}] {label} builds no objects"));
+            }
+            let batches = manifest::batches(kubectl.default_namespace().as_deref(), &lines, &objects);
+            run_command(&client, &kubectl, command, &batches, None, &label);
             if command == "kube.apply" {
                 live.nudge();
             }
@@ -1196,6 +1354,18 @@ impl Server {
         let line = p["position"]["line"].as_u64().unwrap_or(0) as usize;
         let lines = yaml::lines(&text);
         let docs = yaml::parse(&lines);
+        let uri = p["textDocument"]["uri"].as_str().unwrap_or_default();
+        if let Some((_, doc)) = yaml::doc_at(&docs, line).filter(|(_, d)| kustomize::is_kustomization(uri, d)) {
+            let found = (|| {
+                let dir = uri_to_path(uri)?.parent()?.to_path_buf();
+                let root = tree::parse(&lines, doc)?;
+                let r = kustomize::path_refs(&root).into_iter().find(|r| r.pos.line == line)?;
+                Some(kustomize::resolve(&dir, &r).map(|target| location(&path_to_uri(&target), 0)))
+            })();
+            if let Some(found) = found {
+                return self.client.respond(id, found.unwrap_or(Value::Null));
+            }
+        }
         let reference = match yaml::doc_at(&docs, line) {
             Some((_, doc)) if !doc.is_kubeconfig() && line < lines.len() => refs::reference_at(&lines, doc, line),
             _ => None,
@@ -1308,7 +1478,7 @@ impl Server {
         let Some((uri, text)) = self.text(p).filter(|_| self.options.live_status) else { return json!([]) };
         let lines = yaml::lines(&text);
         let docs = yaml::parse(&lines);
-        if uri_to_path(&uri).as_deref().is_some_and(checks::is_patch) {
+        if uri_to_path(&uri).as_deref().is_some_and(|p| checks::is_patch(p) || helm::is_chart_file(p)) {
             return json!([]);
         }
         let first = p["range"]["start"]["line"].as_u64().unwrap_or(0) as usize;
@@ -1651,6 +1821,59 @@ fn value_candidates(wanted: &Wanted, all: &refs::Contents, cluster: &cluster::Vi
         .collect()
 }
 
+/// Field documentation from the built-in kustomization schema.
+fn kustomization_hover(lines: &[&str], doc: &Doc, line: usize) -> Value {
+    let path = yaml::key_path(lines, doc.start, line);
+    let (Some(schema), Some((name, parent))) = (kustomize::schema(), path.split_last()) else { return Value::Null };
+    let Some(field) = schema.at(kustomize::KIND, parent).map(|s| schema.fields(s)).and_then(|fields| {
+        fields.into_iter().find(|f| f.name == *name)
+    }) else {
+        return Value::Null;
+    };
+    json!({
+        "contents": { "kind": "markdown", "value": format!("**{}** `{}`\n\n{}", path.join("."), field.type_label, field.description) },
+        "range": { "start": { "line": line, "character": 0 }, "end": { "line": line, "character": utf16_len(lines[line]) } }
+    })
+}
+
+/// Fields from the built-in schema, and files and folders where a path goes.
+fn kustomization_completion(uri: &str, lines: &[&str], doc: &Doc, line: usize, col: usize) -> Value {
+    let Some(spot) = schema::spot(lines, doc, line, col) else { return Value::Null };
+    let text = lines[line];
+    let items: Vec<Value> = match kustomize::path_at(&spot) {
+        Some(expect) => {
+            let (start, end, space) = match &spot {
+                Spot::Key { col: start, end, .. } => (*start, *end, false),
+                Spot::Value { col: start, needs_space, .. } => (*start, col, *needs_space),
+            };
+            let file = uri_to_path(uri);
+            let Some(dir) = file.as_deref().and_then(std::path::Path::parent) else { return Value::Null };
+            let range = json!({
+                "start": { "line": line, "character": utf16_len(&text[..start]) },
+                "end": { "line": line, "character": utf16_len(&text[..end]) }
+            });
+            kustomize::candidates(dir, &text[start..col], expect, file.as_deref())
+                .into_iter()
+                .map(|c| {
+                    json!({
+                        "label": c.label,
+                        "kind": if c.detail == "file" { 17 } else { 19 },
+                        "detail": c.detail,
+                        "filterText": c.insert,
+                        "sortText": format!("{}{}", c.rank, c.label),
+                        "textEdit": { "range": range, "newText": format!("{}{}", if space { " " } else { "" }, c.insert) }
+                    })
+                })
+                .collect()
+        }
+        None => match kustomize::schema() {
+            Some(schema) => completion_items(schema, kustomize::KIND, &spot, line, text, col),
+            None => Vec::new(),
+        },
+    };
+    json!({ "isIncomplete": false, "items": items })
+}
+
 fn completion_items(
     doc: &schema::Document,
     kind: &str,
@@ -1756,7 +1979,26 @@ impl Analysis {
                 problems.extend(checks::check(uri, lines, doc, &all, &cluster));
             }
         }
+        let mut hints: Vec<Problem> = Vec::new();
+        let dir = uri_to_path(uri).and_then(|p| p.parent().map(std::path::Path::to_path_buf));
+        for doc in docs.iter().filter(|d| kustomize::is_kustomization(uri, d)) {
+            let Some(root) = tree::parse(lines, doc) else { continue };
+            if let Some(schema) = kustomize::schema().filter(|_| self.options.schema_validation) {
+                problems.extend(schema.validate(kustomize::KIND, &root, false));
+            }
+            if let Some(dir) = dir.as_deref().filter(|_| self.options.check_references) {
+                problems.extend(kustomize::check_paths(dir, &root));
+            }
+            if self.options.best_practices && !self.ignored.iter().any(|r| r == kustomize::DEPRECATED_RULE) {
+                hints.extend(kustomize::deprecations(&root));
+            }
+        }
         let mut diags: Vec<Value> = problems.iter().map(|p| problem_diagnostic(lines, p)).collect();
+        for hint in &hints {
+            let mut d = problem_diagnostic(lines, hint);
+            d["code"] = json!(kustomize::DEPRECATED_RULE);
+            diags.push(d);
+        }
         if self.options.best_practices && !patch {
             for doc in objects() {
                 let Some(root) = tree::parse(lines, doc) else { continue };

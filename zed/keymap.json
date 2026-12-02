@@ -7,7 +7,8 @@
       "ctrl-alt-shift-k": ["task::Spawn", { "task_name": "Kubernetes: Switch context…" }],
       "ctrl-alt-l": ["task::Spawn", { "task_name": "Kubernetes: Stream logs (resource under cursor)" }],
       "ctrl-alt-s": ["task::Spawn", { "task_name": "Kubernetes: Shell into pod (resource under cursor)" }],
-      "ctrl-alt-p": ["task::Spawn", { "task_name": "Kubernetes: Port-forward (resource under cursor)" }]
+      "ctrl-alt-p": ["task::Spawn", { "task_name": "Kubernetes: Port-forward (resource under cursor)" }],
+      "ctrl-alt-9": ["task::Spawn", { "task_name": "Kubernetes: Open k9s" }]
     }
   }
 ]

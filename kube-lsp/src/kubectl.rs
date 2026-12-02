@@ -87,7 +87,8 @@ pub fn safe_arg(value: &str, what: &str) -> Result<String, String> {
 
 /// Whether to add the default `--namespace` to a command line.
 fn needs_namespace(args: &[&str]) -> bool {
-    const GLOBAL: &[&str] = &["config", "api-resources", "api-versions", "explain", "version", "cluster-info"];
+    const GLOBAL: &[&str] =
+        &["config", "api-resources", "api-versions", "explain", "version", "cluster-info", "kustomize"];
     if args.first().is_some_and(|a| GLOBAL.contains(a)) {
         return false;
     }

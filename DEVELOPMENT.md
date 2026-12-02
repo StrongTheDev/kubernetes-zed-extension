@@ -61,6 +61,28 @@ wake a background thread that runs one `kubectl get <kind/name>… -o json
 something changed. It polls every 15 s (4 s while something shows `⟳`) for
 documents whose hints were asked for in the last two minutes.
 
+### Kustomize and Helm
+
+A kustomization isn't a cluster object, so its schema is compiled in
+(`kustomization.json`, in the same layout as the cluster's OpenAPI so `schema.rs`
+validates and completes it). The code actions run `kubectl kustomize` and then
+feed the output through the same apply / diff / dry-run path as a manifest, which
+keeps the session's default namespace handling. kustomize reads from disk, so the
+actions refuse while an open buffer in the folders it reads has unsaved changes.
+
+Helm templates are left to the Helm extension. Files under a chart's `templates/`
+(and `Chart.yaml`) get no diagnostics, code actions or inlay hints, and the
+workspace index skips them. An extension can't claim a folder for a language:
+`path_suffixes` matches file names only, and `first_line_pattern` is consulted
+only when no suffix matches. So the README asks users for a `file_types` mapping.
+
+### k9s and Headlamp
+
+Neither is bundled or downloaded. `kube-lsp k9s` runs k9s in the task's terminal
+with `--kubeconfig/--context/--namespace` from the session. `kube-lsp headlamp`
+starts the desktop app detached, with `KUBECONFIG` pointing at the session's
+kubeconfig (Headlamp has no flag to pick a context).
+
 ## Layout
 
 ```
@@ -75,6 +97,10 @@ kube-lsp/src/
   refs.rs             Cross-resource references, usages, workspace index
   checks.rs           Broken reference / selector / port warnings
   lint.rs             Best-practice hints
+  kustomize.rs        Kustomization schema, path checks and completion, builds
+  kustomization.json  Built-in schema of kustomization files (OpenAPI layout)
+  helm.rs             Recognises Helm chart files, which are left alone
+  apps.rs             Opens k9s / Headlamp on the session's cluster
   status.rs           Live status summaries for inlay hints
   secret.rs           Secret data <-> stringData conversion, base64
   forward.rs          Background port-forwards started from the editor
@@ -118,6 +144,7 @@ The subcommands run on their own too, which is handy for the task code:
 ```sh
 kube-lsp logs deploy/web
 kube-lsp port-forward svc/web 8080:80
+kube-lsp k9s deployments --readonly
 kube-lsp shell --file app.yaml --line 12
 kube-lsp --help
 ```
