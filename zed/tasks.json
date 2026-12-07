@@ -30,7 +30,7 @@
   {
     "label": "Kubernetes: Stream logs (resource under cursor)",
     "command": "kube-lsp",
-    "args": ["logs", "--file", "$ZED_FILE", "--line", "$ZED_ROW"],
+    "args": ["logs", "--at-cursor"],
     "use_new_terminal": true,
     "allow_concurrent_runs": true,
     "reveal": "always"
@@ -46,7 +46,7 @@
   {
     "label": "Kubernetes: Shell into pod (resource under cursor)",
     "command": "kube-lsp",
-    "args": ["shell", "--file", "$ZED_FILE", "--line", "$ZED_ROW"],
+    "args": ["shell", "--at-cursor"],
     "use_new_terminal": true,
     "allow_concurrent_runs": true,
     "reveal": "always"
@@ -62,7 +62,7 @@
   {
     "label": "Kubernetes: Port-forward (resource under cursor)",
     "command": "kube-lsp",
-    "args": ["port-forward", "--file", "$ZED_FILE", "--line", "$ZED_ROW"],
+    "args": ["port-forward", "--at-cursor"],
     "use_new_terminal": true,
     "allow_concurrent_runs": true,
     "reveal": "always"
@@ -86,7 +86,7 @@
   {
     "label": "Kubernetes: Open k9s (resource under cursor)",
     "command": "kube-lsp",
-    "args": ["k9s", "--file", "$ZED_FILE", "--line", "$ZED_ROW"],
+    "args": ["k9s", "--at-cursor"],
     "use_new_terminal": true,
     "allow_concurrent_runs": true,
     "reveal": "always"

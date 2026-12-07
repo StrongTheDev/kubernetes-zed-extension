@@ -46,7 +46,8 @@ USAGE:
     kube-lsp k9s [VIEW] [--namespace NS] [K9S FLAGS...]  k9s on the session's cluster
     kube-lsp headlamp                                     the Headlamp app with the session's kubeconfig
 
-  For the resource under the cursor, add `--file PATH --line N` ($ZED_FILE/$ZED_ROW).
+  For the resource under the cursor, add `--file PATH --line N`, or `--at-cursor`
+  in a Zed task (reads $ZED_FILE/$ZED_ROW from the environment).
 ";
 
 fn main() {
@@ -67,6 +68,18 @@ fn main() {
             "--namespace" | "-n" => namespace = args.next(),
             "--file" => term.file = args.next(),
             "--line" => term.line = args.next().and_then(|l| l.parse().ok()),
+            // Zed exports task variables to the task's environment. Reading
+            // them there avoids the shell, which splits paths with spaces.
+            "--at-cursor" => match (std::env::var("ZED_FILE"), std::env::var("ZED_ROW")) {
+                (Ok(file), Ok(row)) if !file.is_empty() => {
+                    term.file = Some(file);
+                    term.line = row.parse().ok();
+                }
+                _ => {
+                    eprintln!("kube-lsp: no file is open. Open a manifest, put the cursor in a resource and run the task again.");
+                    std::process::exit(1);
+                }
+            },
             "--container" | "-c" => term.container = args.next(),
             "--tail" => term.tail = args.next().and_then(|t| t.parse().ok()),
             "--stdio" => {} // passed by some clients; stdio is the only transport

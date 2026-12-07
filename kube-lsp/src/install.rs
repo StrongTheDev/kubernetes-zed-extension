@@ -146,12 +146,20 @@ fn merge(src: &str, launcher: &Path) -> Result<Merged, String> {
         match existing.iter().find(|t| t.label == label) {
             Some(found) => {
                 known += 1;
+                let mut changed = false;
                 if let Some((a, b)) = found.command {
                     if serde_json::from_str::<Value>(&src[a..b]).ok().as_ref() != Some(&command) {
-                        updated += 1;
+                        changed = true;
                         edits.push((a, b, command.to_string()));
                     }
                 }
+                if let (Some((a, b)), Some(new)) = (found.args, task.get("args")) {
+                    if parse_jsonc(&src[a..b]).is_ok_and(|old| is_retired_args(&old)) {
+                        changed = true;
+                        edits.push((a, b, render_list(new)));
+                    }
+                }
+                updated += usize::from(changed);
             }
             None => {
                 added += 1;
@@ -188,15 +196,27 @@ fn merge(src: &str, launcher: &Path) -> Result<Merged, String> {
     Ok(Merged { text, added, updated, known })
 }
 
+/// Arguments of earlier versions that no longer work: `$ZED_FILE` as an
+/// argument is split at spaces by the shell. Customised arguments are kept.
+fn is_retired_args(args: &Value) -> bool {
+    let Some(items) = args.as_array() else { return false };
+    let items: Vec<&str> = items.iter().filter_map(Value::as_str).collect();
+    matches!(items.as_slice(), [_, "--file", "$ZED_FILE", "--line", "$ZED_ROW"])
+}
+
+fn render_list(v: &Value) -> String {
+    match v.as_array() {
+        Some(items) => format!("[{}]", items.iter().map(Value::to_string).collect::<Vec<_>>().join(", ")),
+        None => v.to_string(),
+    }
+}
+
 /// Keeps the template's key order (serde_json would sort keys).
 fn render_task(task: &Value, command: &Value) -> String {
     let mut out = format!("{{\n  \"label\": {},\n  \"command\": {command}", task["label"]);
     for key in ["args", "use_new_terminal", "allow_concurrent_runs", "reveal", "hide"] {
         let Some(v) = task.get(key) else { continue };
-        let rendered = match v.as_array() {
-            Some(items) => format!("[{}]", items.iter().map(Value::to_string).collect::<Vec<_>>().join(", ")),
-            None => v.to_string(),
-        };
+        let rendered = render_list(v);
         out.push_str(&format!(",\n  \"{key}\": {rendered}"));
     }
     out.push_str("\n}");
@@ -275,6 +295,8 @@ struct ExistingTask {
     label: String,
     /// Byte range of the `command` value.
     command: Option<(usize, usize)>,
+    /// Byte range of the `args` list.
+    args: Option<(usize, usize)>,
 }
 
 fn top_level_tasks(src: &str, toks: &[Token]) -> Vec<ExistingTask> {
@@ -286,7 +308,7 @@ fn top_level_tasks(src: &str, toks: &[Token]) -> Vec<ExistingTask> {
             "{" | "[" => {
                 depth += 1;
                 if depth == 2 && text(i) == "{" {
-                    out.push(ExistingTask { label: String::new(), command: None });
+                    out.push(ExistingTask { label: String::new(), command: None, args: None });
                 }
             }
             "}" | "]" => depth -= 1,
@@ -297,6 +319,18 @@ fn top_level_tasks(src: &str, toks: &[Token]) -> Vec<ExistingTask> {
                         task.label = serde_json::from_str(&src[value.start..value.end]).unwrap_or_default();
                     }
                     "\"command\"" => task.command = Some((value.start, value.end)),
+                    "\"args\"" if text(i + 2) == "[" => {
+                        let mut open = 0;
+                        let end = toks[i + 2..].iter().find(|t| {
+                            match &src[t.start..t.end] {
+                                "[" => open += 1,
+                                "]" => open -= 1,
+                                _ => {}
+                            }
+                            open == 0
+                        });
+                        task.args = end.map(|e| (value.start, e.end));
+                    }
                     _ => {}
                 }
             }
@@ -335,6 +369,18 @@ mod tests {
         }
         assert!(m.text.contains(r#""C:\\a b\\kube-lsp.exe""#));
         assert!(!m.text.contains("\"kube-lsp\""));
+    }
+
+    #[test]
+    fn replaces_retired_cursor_arguments_only() {
+        let src = r#"[
+  { "label": "Kubernetes: Stream logs (resource under cursor)", "command": "x", "args": ["logs", "--file", "$ZED_FILE", "--line", "$ZED_ROW"] },
+  { "label": "Kubernetes: Shell into pod (resource under cursor)", "command": "x", "args": ["shell", "--file", "$ZED_FILE", "--line", "$ZED_ROW", "-c", "app"] }
+]"#;
+        let m = merge(src, Path::new("x")).unwrap();
+        assert_eq!(m.updated, 1);
+        assert!(m.text.contains(r#""args": ["logs", "--at-cursor"]"#), "{}", m.text);
+        assert!(m.text.contains(r#""-c", "app"]"#), "customised arguments are kept");
     }
 
     #[test]

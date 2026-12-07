@@ -1,6 +1,6 @@
 //! Commands that stay open in Zed's terminal: following logs, a shell in a
 //! pod, port-forwarding. They run as Zed tasks, usually for the resource
-//! under the cursor (`--file $ZED_FILE --line $ZED_ROW`).
+//! under the cursor (`--at-cursor`, which reads `ZED_FILE`/`ZED_ROW`).
 
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
