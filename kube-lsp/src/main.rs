@@ -13,6 +13,7 @@ mod lsp;
 mod manifest;
 mod mcp;
 mod refs;
+mod rollout;
 mod schema;
 mod secret;
 mod session;

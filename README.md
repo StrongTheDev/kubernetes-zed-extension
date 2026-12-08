@@ -89,8 +89,8 @@ In a `kustomization.yaml` (or a `kind: Component`):
   as `bases`, `commonLabels` and `patchesStrategicMerge`.
 - **Go to definition** (`F12`) on a path opens that file, or the folder's
   kustomization.
-- **Code actions**: 🧱 Preview kustomize build (opens the output in a new tab),
-  🧪 Dry-run, 🔍 Diff against cluster, 🚀 Apply and 🗑️ Delete. They use
+- **Code actions**: 🧱 Preview build (opens the output in a new tab), 🚀 Apply,
+  🔍 Diff with cluster, 🧪 Dry-run on server and 🗑️ Delete from cluster. They use
   `kubectl kustomize`, so nothing else needs installing, and they read the files
   from disk: save your changes first.
 
@@ -113,16 +113,15 @@ On the object under the cursor:
 
 | | |
 |---|---|
-| 🚀 Apply · 🧪 Dry-run · 🔍 Diff against cluster | also for all objects in the file |
-| 📄 Open live YAML · 📋 Describe · 🔔 Show events · 📜 Show logs | opens the result in a new tab |
-| ⚖️ Scale… · 🔄 Restart · 🕘 Rollout history · ⏪ Undo last rollout | Deployments, StatefulSets (and DaemonSets, ReplicaSets where it applies) |
+| 🚀 Apply · 🔍 Diff with cluster · 🧪 Dry-run on server | also for all objects in the file |
+| 📋 Describe (events included) · 📄 Open live YAML · 📜 Show logs | opens the result in a new tab |
+| ⚖️ Scale… · 🔄 Restart · ⏪ Undo last rollout | Deployments, StatefulSets (and DaemonSets, ReplicaSets where it applies). Undo shows the revision it goes back to, with its images |
 | 🔌 Port-forward… · ⏹️ Stop port-forward | runs in the background until you stop it or close Zed |
 | 🔓 Decode Secret data · 🔒 Encode stringData | edits the buffer so you can read and change values |
 | 🗑️ Delete from cluster | asks first |
 
 Actions that change the cluster tell you which context they ran against. Restart,
-undo and delete ask for confirmation. Prefer text? Set `codeActionIcons` to
-`false` and the titles start with `K8S:` instead.
+undo and delete ask for confirmation.
 
 ### Live status
 
@@ -167,12 +166,12 @@ another cluster for a while:
 | Use a kubeconfig file | Open it in Zed, press `ctrl-.`, then **🔗 Connect using this kubeconfig**, or run the **Select kubeconfig…** task |
 | Paste a kubeconfig | Paste it into a new buffer, set the language to YAML, then use the same action |
 | Switch context | `ctrl-.` in any manifest, then **☸️ Switch cluster context…** |
-| Set a default namespace | `ctrl-.`, then **🏷️ Set default namespace…** |
-| Go back to your default | `ctrl-.`, then **⏏️ Disconnect session** |
+| Set a default namespace | Run the **Set default namespace…** task |
+| Go back to your default | Run the **Use default kubeconfig** task |
 
 - **Your own kubeconfig is never changed.** The choice is passed to each kubectl
   call, so your terminal keeps its own context.
-- The choice lasts until you disconnect, also across Zed restarts. Editor actions,
+- The choice lasts until you run **Use default kubeconfig**, also across Zed restarts. Editor actions,
   tasks and the Agent tools all use it.
 - A kubeconfig named `config` without an extension isn't detected as YAML. Add
   `"file_types": { "YAML": ["**/.kube/config"] }` to your settings.
@@ -204,7 +203,6 @@ All optional, under `lsp.kube-lsp.initialization_options` in your Zed settings
 
 | Setting | Default | |
 |---|---|---|
-| `codeActionIcons` | `true` | Emoji in code action titles; `false` uses a `K8S:` prefix |
 | `liveStatus` | `true` | Live status inlay hints |
 | `schemaValidation` | `true` | Checks against the cluster's schemas while typing |
 | `checkReferences` | `true` | Broken reference warnings |
@@ -217,7 +215,7 @@ All optional, under `lsp.kube-lsp.initialization_options` in your Zed settings
 ```jsonc
 "lsp": {
   "kube-lsp": {
-    "initialization_options": { "ignoreChecks": ["readiness-probe"], "codeActionIcons": false }
+    "initialization_options": { "ignoreChecks": ["readiness-probe"], "liveStatus": false }
   }
 }
 ```

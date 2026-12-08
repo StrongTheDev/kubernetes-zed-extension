@@ -90,7 +90,15 @@ extension.toml        Zed manifest (language server)
 src/lib.rs            WASM extension: finds or downloads kube-lsp, launches it
 kube-lsp/src/
   main.rs             CLI entry: lsp | mcp | session commands | terminal commands
-  lsp.rs              Language server
+  lsp/                Language server
+    mod.rs            Startup, message loop, shared state
+    diagnostics.rs    Checks while typing, dry-run on save
+    completion.rs     Hover and completion
+    actions.rs        Code actions and the commands they run
+    connect.rs        Connecting a kubeconfig, switching context
+    navigation.rs     Definition, usages, rename, outline
+    live.rs           Live status inlay hints
+  rollout.rs          Rollout history for the undo confirmation
   mcp.rs              MCP server
   tree.rs             Positioned YAML tree for validation
   schema.rs           OpenAPI v3: cache, completion, validation
