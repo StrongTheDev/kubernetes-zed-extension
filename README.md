@@ -32,10 +32,11 @@ and it works against the cluster your `kubectl` talks to.
 2. **Have `kubectl` working** in your shell. The plugin uses your kubeconfig, auth
    plugins and cloud logins exactly as your terminal does.
 3. **Add the command palette tasks.** Open a manifest, press `ctrl-.` (`cmd-.` on
-   macOS) and choose **🧩 Install command palette tasks**. This adds the
+   macOS) and choose **🧩 Set up command palette tasks**. It opens the
    "Kubernetes: …" entries (pick a kubeconfig, stream logs, open a shell,
-   port-forward) to Zed's `task: spawn` list. When an update brings new tasks the
-   same action comes back as **Update command palette tasks**.
+   port-forward); paste them into your tasks file (`zed: open tasks`) and they
+   show up in `task: spawn`. When an update brings new tasks the same action
+   comes back as **Update command palette tasks**.
 4. **Recommended settings** (`zed: open settings`):
 
    ```jsonc
@@ -186,8 +187,9 @@ yourself in your settings:
 ```jsonc
 "context_servers": {
   "kubernetes": {
-    // Windows: "C:/Users/<you>/AppData/Local/kube-lsp/bin/kube-lsp.exe"
-    "command": "/home/<you>/.local/state/kube-lsp/bin/kube-lsp",
+    // Windows: "C:/Users/<you>/AppData/Local/Zed/extensions/work/kubernetes-lsp/state/bin/kube-lsp.exe"
+    // macOS:   "/Users/<you>/Library/Application Support/Zed/extensions/work/kubernetes-lsp/state/bin/kube-lsp"
+    "command": "/home/<you>/.local/share/zed/extensions/work/kubernetes-lsp/state/bin/kube-lsp",
     "args": ["mcp"]   // add "--read-only" to hide the tools that change the cluster
   }
 }
@@ -225,7 +227,7 @@ All optional, under `lsp.kube-lsp.initialization_options` in your Zed settings
 - Schemas are fetched from your cluster and cached on disk, so completion and
   validation also work offline for a cluster you have used before.
 - Results of actions (describe, logs, live YAML) are written to a private folder
-  (`%LOCALAPPDATA%\kube-lsp\output`, or `~/.local/state/kube-lsp/output`) and
+  (`state/output` in the extension's folder inside Zed's data directory) and
   deleted after a day. Going to the definition of a Secret that is only in the
   cluster opens it with its values redacted.
 - A pasted kubeconfig is copied to a private file only while you use it.
@@ -257,7 +259,7 @@ All optional, under `lsp.kube-lsp.initialization_options` in your Zed settings
 - **Nothing happens in a YAML file**: check `kubectl get pods` works in your
   shell, then look at the "Kubernetes" entry in `dev: open language server logs`.
 - **No live status**: turn on `inlay_hints` (step 4 above).
-- **Tasks are missing**: run the **Install command palette tasks** action again.
+- **Tasks are missing**: run the **Set up command palette tasks** action again and paste its entries.
 - **No checks in a Helm template**: on purpose, see [Helm charts](#helm-charts).
 
 Want to build it yourself or contribute? See [DEVELOPMENT.md](DEVELOPMENT.md).

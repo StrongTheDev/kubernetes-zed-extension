@@ -1,7 +1,7 @@
 // Kubernetes tasks for Zed.
-// Easiest: run the code action "Kubernetes: Install command palette tasks" in a
-// manifest. By hand: copy these into your tasks file ("zed: open tasks") or a
-// project's .zed/tasks.json; they then need `kube-lsp` on PATH.
+// Easiest: run the code action "Set up command palette tasks" in a manifest; it
+// opens these with the full path to kube-lsp filled in. Copied from here, they
+// need `kube-lsp` on PATH.
 [
   {
     "label": "Kubernetes: Select kubeconfig…",

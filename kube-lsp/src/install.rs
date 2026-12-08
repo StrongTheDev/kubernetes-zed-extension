@@ -2,8 +2,8 @@
 //!
 //! Zed keeps the `kube-lsp` it downloads in a versioned directory that tasks
 //! cannot refer to. So the language server copies itself to one fixed path
-//! (the *launcher*) whenever it starts, and `install-tasks` writes Zed task
-//! entries that call that path. The editor, tasks and the MCP server then run one build
+//! (the *launcher*) whenever it starts, and the task entries it hands out
+//! (a snippet to paste, or `install-tasks` on request) call that path. The editor, tasks and the MCP server then run one build
 //! without anything having to be on PATH.
 
 use std::path::{Path, PathBuf};
@@ -114,6 +114,34 @@ pub fn install_tasks() -> Result<String, String> {
         merged.added,
         merged.updated,
         path.display()
+    ))
+}
+
+/// Our tasks, pointing at the launcher, ready to paste into Zed's tasks file.
+/// Written to the output directory; the user's own `tasks.json` is not touched.
+pub fn write_snippet() -> Result<PathBuf, String> {
+    let launcher = refresh_launcher().map_err(|e| format!("could not install the launcher: {e}"))?;
+    let path = crate::session::output_dir().join("zed-tasks.jsonc");
+    crate::session::write_private(&path, snippet(&launcher)?.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(path)
+}
+
+fn snippet(launcher: &Path) -> Result<String, String> {
+    let command = Value::String(launcher.to_string_lossy().into_owned());
+    let template = parse_jsonc(TEMPLATE)?;
+    let tasks: Vec<String> = template
+        .as_array()
+        .ok_or("task template is not a list")?
+        .iter()
+        .map(|t| render_task(t, &command).replace('\n', "\n  "))
+        .collect();
+    Ok(format!(
+        "// Kubernetes tasks for Zed's command palette (\"task: spawn\").\n\
+         // Run \"zed: open tasks\" and paste the entries below inside its [ ],\n\
+         // replacing any older \"Kubernetes: …\" tasks. Or paste the whole list\n\
+         // if the file is empty.\n\
+         [\n  {}\n]\n",
+        tasks.join(",\n  ")
     ))
 }
 
@@ -339,6 +367,15 @@ mod tests {
         }
         assert!(m.text.contains(r#""C:\\a b\\kube-lsp.exe""#));
         assert!(!m.text.contains("\"kube-lsp\""));
+    }
+
+    #[test]
+    fn snippet_lists_every_task_at_the_launcher() {
+        let launcher = Path::new(r"C:\a b\kube-lsp.exe");
+        let text = snippet(launcher).unwrap();
+        assert_eq!(parse_jsonc(&text).unwrap().as_array().unwrap().len(), count());
+        let m = merge(&text, launcher).unwrap();
+        assert_eq!((m.added, m.updated, m.known), (0, 0, count()));
     }
 
     #[test]

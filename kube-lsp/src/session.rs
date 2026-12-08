@@ -38,7 +38,39 @@ impl Session {
     }
 }
 
+/// Where the session, caches, launcher and output files live.
+///
+/// Run by the Zed extension, that is a `state` folder in the extension's own
+/// work directory, so nothing is written outside Zed's folders and
+/// uninstalling the extension removes it. Run any other way, it is the
+/// user's state directory.
 pub fn state_dir() -> PathBuf {
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        std::env::var_os("KUBE_LSP_STATE_DIR")
+            .map(PathBuf::from)
+            .or_else(|| zed_state_dir(&std::env::current_exe().ok()?))
+            .unwrap_or_else(user_state_dir)
+    })
+    .clone()
+}
+
+/// `<work>/kube-lsp-v1.2.3/kube-lsp` (a download) and `<work>/state/bin/kube-lsp`
+/// (the launcher) both give `<work>/state`, where `<work>` is
+/// `…/extensions/work/<extension id>`.
+fn zed_state_dir(exe: &Path) -> Option<PathBuf> {
+    let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let parent = exe.parent()?;
+    let work = match name(parent).as_str() {
+        "bin" if name(parent.parent()?) == "state" => parent.parent()?.parent()?,
+        dir if dir.starts_with("kube-lsp-v") => parent.parent()?,
+        _ => return None,
+    };
+    let in_zed = name(work.parent()?) == "work" && name(work.parent()?.parent()?) == "extensions";
+    in_zed.then(|| work.join("state"))
+}
+
+fn user_state_dir() -> PathBuf {
     let base = if cfg!(windows) {
         std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
     } else {
@@ -163,6 +195,17 @@ pub fn store_kubeconfig(content: &str) -> std::io::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keeps_state_in_zeds_folder_when_run_by_the_extension() {
+        let work = Path::new("/home/u/.local/share/zed/extensions/work/kubernetes-lsp");
+        for exe in ["kube-lsp-v0.5.0/kube-lsp", "state/bin/kube-lsp"] {
+            assert_eq!(zed_state_dir(&work.join(exe)), Some(work.join("state")), "{exe}");
+        }
+        for exe in ["/usr/local/bin/kube-lsp", "/home/u/kube-lsp-v0.5.0/kube-lsp", "/opt/state/bin/kube-lsp"] {
+            assert_eq!(zed_state_dir(Path::new(exe)), None, "{exe}");
+        }
+    }
 
     #[test]
     fn roundtrip() {

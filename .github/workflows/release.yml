@@ -11,7 +11,7 @@ jobs:
     steps:
       - uses: huacnlee/zed-extension-action@v2
         with:
-          extension-name: kubernetes-plugin
+          extension-name: kubernetes-lsp
           push-to: StrongTheDev/zed-extensions-fork
         env:
           # the personal access token should have "repo" & "workflow" scopes

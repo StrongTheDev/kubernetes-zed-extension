@@ -37,7 +37,7 @@ USAGE:
     kube-lsp set-namespace [NAME | -]                     `-` = the context's default
     kube-lsp reset-session
     kube-lsp status
-    kube-lsp install-tasks                                add these commands to Zed's tasks
+    kube-lsp install-tasks                                merge these commands into Zed's tasks.json
 
   In the terminal, until Ctrl+C (no target = pick from the cluster):
     kube-lsp logs [POD | KIND/NAME] [--namespace NS] [--container C] [--tail N]

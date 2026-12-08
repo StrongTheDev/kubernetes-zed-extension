@@ -27,15 +27,26 @@ Windows understands.
 ### The launcher and the tasks
 
 Tasks can't see the extension's versioned download directory. So whenever the
-language server starts it copies itself to a fixed path
-(`%LOCALAPPDATA%\kube-lsp\bin\kube-lsp.exe`, `~/.local/state/kube-lsp/bin/kube-lsp`).
+language server starts it copies itself to a fixed path, `bin/kube-lsp` in the
+state directory.
+
+The state directory (session, caches, launcher, output) is `state/` in the
+extension's work directory (`…/Zed/extensions/work/kubernetes-lsp/state`) when
+`kube-lsp` runs from there, either as a download (`kube-lsp-v*/`) or as the
+launcher (`state/bin/`), so nothing is written outside Zed's folders and
+uninstalling the extension removes it. Run from anywhere else, it is
+`%LOCALAPPDATA%\kube-lsp` or `~/.local/state/kube-lsp`. `KUBE_LSP_STATE_DIR`
+overrides both.
 On Windows a running copy is locked, so it is renamed aside as `old-<pid>` and
 deleted later.
 
-The **Install command palette tasks** code action (and `kube-lsp install-tasks`)
-merges [`zed/tasks.json`](zed/tasks.json) into Zed's user `tasks.json`, pointing
-`command` at the launcher. The merge keeps comments, other tasks and fields the
-user changed; it only adds missing tasks and repoints `command`. The template is
+The **Set up command palette tasks** code action writes
+[`zed/tasks.json`](zed/tasks.json), with `command` pointing at the launcher, to
+`zed-tasks.jsonc` in the output directory and opens it for the user to paste. It
+never edits Zed's own `tasks.json`; it only reads it to tell whether the tasks
+are missing or outdated. `kube-lsp install-tasks`, run by hand, merges them in
+instead: the merge keeps comments, other tasks and fields the user changed, and
+only adds missing tasks and repoints `command`. The template is
 compiled in with `include_str!`, so new tasks ship with a new binary and the action
 reappears as **Update**.
 
@@ -116,7 +127,7 @@ kube-lsp/src/
   cluster.rs          Cached cluster lookups for the checks and completion
   manifest.rs         kubectl input: namespace batching, Secret redaction
   buffers.rs          Unsaved buffer outlines for tasks
-  install.rs          Task launcher + Zed tasks.json installer
+  install.rs          Task launcher, tasks snippet, `install-tasks` merge
   kubectl.rs          kubectl wrapper (cluster/namespace selection, timeouts)
   session.rs          Active cluster selection shared by everything
   cli.rs              select-kubeconfig / switch-context / set-namespace / status
@@ -158,8 +169,7 @@ kube-lsp --help
 ```
 
 For tests that must not touch your own setup, point the state at a temporary
-directory: `LOCALAPPDATA` (Windows) or `XDG_STATE_HOME` (elsewhere) moves the
-session, caches and launcher, `KUBE_LSP_ZED_TASKS` the tasks file, and `KUBECONFIG`
+directory: `KUBE_LSP_STATE_DIR` moves the session, caches and launcher, `KUBE_LSP_ZED_TASKS` the tasks file, and `KUBECONFIG`
 a throwaway cluster such as one from `k3d cluster create`.
 
 ## Releasing
@@ -183,10 +193,9 @@ in short, and where this extension stands:
 - The language server is downloaded, not bundled. ✅
 - No MCP server registration (Zed no longer accepts new MCP server extensions);
   `kube-lsp mcp` is documented for manual setup instead. ✅
-- The extension (WASM) only touches its own work directory. The language server
-  is a separate program: it writes its state under `kube-lsp/` in the user's state
-  directory, and changes Zed's `tasks.json` only when the user runs the install
-  action.
-- The extension provides only a language server, so the guidelines suggest an ID
-  that says so (for example ending in `-lsp`).
+- Everything stays in the extension's work directory: the downloads, and the
+  language server's state in `state/`. It never edits Zed's settings or
+  `tasks.json`: the tasks action opens a snippet for the user to paste. ✅
+- The extension provides only a language server, so its ID ends in `-lsp`
+  (`kubernetes-lsp`). ✅
 - Test the extension inside Zed at the commit you submit.

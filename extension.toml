@@ -1,6 +1,6 @@
-id = "kubernetes-plugin"
-name = "Kubernetes Plugin"
-version = "0.5.0"
+id = "kubernetes-lsp"
+name = "Kubernetes Plugin (LSP)"
+version = "0.5.1"
 schema_version = 1
 authors = ["kubernetes plugin contributors"]
 description = "Unofficial Kubernetes support for Zed, aiming for parity with the JetBrains Kubernetes plugin. Read more in the README at the repo."

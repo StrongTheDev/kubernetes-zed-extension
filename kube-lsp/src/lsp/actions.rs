@@ -78,7 +78,7 @@ impl Server {
             _ if !doc.is_resource() && !kustomization => {}
             TaskState::Current => {}
             TaskState::Missing => {
-                session_actions.push(action("kube.installTasks", title("🧩", "Install command palette tasks"), -1));
+                session_actions.push(action("kube.installTasks", title("🧩", "Set up command palette tasks"), -1));
             }
             TaskState::Outdated => {
                 session_actions.push(action("kube.installTasks", title("🧩", "Update command palette tasks"), -1));
@@ -158,8 +158,15 @@ impl Server {
         match command.as_str() {
             "kube.switchContext" => return self.prompt_context(None),
             "kube.installTasks" => {
-                return match install::install_tasks() {
-                    Ok(message) => self.client.show(3, format!("Kubernetes: {message}")),
+                return match install::write_snippet() {
+                    Ok(path) => {
+                        self.client.open_document(&path);
+                        self.client.show(
+                            3,
+                            "Kubernetes: copy these tasks into your tasks file (\"zed: open tasks\"), \
+                             then find them with \"task: spawn\".",
+                        );
+                    }
                     Err(e) => self.client.show(1, format!("Kubernetes: {e}")),
                 };
             }
